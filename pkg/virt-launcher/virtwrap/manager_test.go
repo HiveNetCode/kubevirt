@@ -24,6 +24,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,6 +52,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/ephemeral-disk/fake"
 	cmdv1 "kubevirt.io/kubevirt/pkg/handler-launcher-com/cmd/v1"
 	hostdisk "kubevirt.io/kubevirt/pkg/host-disk"
+	"kubevirt.io/kubevirt/pkg/hypervisor"
 	"kubevirt.io/kubevirt/pkg/liveupdate/memory"
 	osdisk "kubevirt.io/kubevirt/pkg/os/disk"
 	virtpointer "kubevirt.io/kubevirt/pkg/pointer"
@@ -419,17 +421,29 @@ var _ = Describe("Manager", func() {
 		freePageReportingDisabled := clusterConfig.IsFreePageReportingDisabled()
 		serialConsoleLogDisabled := clusterConfig.IsSerialConsoleLogDisabled()
 
+		// Mirror the manager's hypervisor device check (newLibvirtDomainManagerDefault
+		// constructs with v1.KvmHypervisorName): when the device is present the
+		// rendered domain type is kvm, without it qemu — the expected XML must
+		// match whichever the machine produces.
+		hypervisorDeviceAvailable := true
+		if _, err := os.Stat("/dev/" + hypervisor.NewLauncherHypervisorResources(v1.KvmHypervisorName).GetHypervisorDevice()); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				hypervisorDeviceAvailable = false
+			}
+		}
+
 		c := &convertertypes.ConverterContext{
-			Architecture:      arch.NewConverter(runtime.GOARCH),
-			VirtualMachine:    vmi,
-			AllowEmulation:    true,
-			SMBios:            &cmdv1.SMBios{},
-			HotplugVolumes:    hotplugVolumes,
-			PermanentVolumes:  permanentVolumes,
-			FreePageReporting: isFreePageReportingEnabled(freePageReportingDisabled, vmi),
-			SerialConsoleLog:  isSerialConsoleLogEnabled(serialConsoleLogDisabled, vmi),
-			CPUSet:            []int{0, 1, 2, 3, 4, 5},
-			Topology:          topology,
+			Architecture:              arch.NewConverter(runtime.GOARCH),
+			VirtualMachine:            vmi,
+			AllowEmulation:            true,
+			SMBios:                    &cmdv1.SMBios{},
+			HotplugVolumes:            hotplugVolumes,
+			PermanentVolumes:          permanentVolumes,
+			FreePageReporting:         isFreePageReportingEnabled(freePageReportingDisabled, vmi),
+			SerialConsoleLog:          isSerialConsoleLogEnabled(serialConsoleLogDisabled, vmi),
+			CPUSet:                    []int{0, 1, 2, 3, 4, 5},
+			Topology:                  topology,
+			HypervisorDeviceAvailable: hypervisorDeviceAvailable,
 		}
 		Expect(converter.Convert_v1_VirtualMachineInstance_To_api_Domain(vmi, domain, c)).To(Succeed())
 		api.NewDefaulter(runtime.GOARCH).SetObjectDefaults_Domain(domain)
@@ -541,6 +555,123 @@ var _ = Describe("Manager", func() {
 			newspec, err := manager.SyncVMI(vmi, true, &cmdv1.VirtualMachineOptions{VirtualMachineSMBios: &cmdv1.SMBios{}})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(newspec).ToNot(BeNil())
+		})
+
+		Context("with a memory restore annotation", func() {
+			// stateFile writes a checkpoint state file into the virt share dir and
+			// returns its path, so os.Stat in the restore branch finds it.
+			stateFile := func() string {
+				f := filepath.Join(testVirtShareDir, "checkpoint-state")
+				Expect(os.MkdirAll(testVirtShareDir, 0o755)).To(Succeed())
+				Expect(os.WriteFile(f, []byte("checkpoint"), 0o600)).To(Succeed())
+				return f
+			}
+
+			// restoreXML renders the XML of the final define — the same XML the
+			// restore passes to DomainRestoreFlags, mirroring setDomainExpectations.
+			restoreXML := func(vmi *v1.VirtualMachineInstance) string {
+				domainSpec := expectedDomainFor(vmi)
+				placeholderCount, err := calculatePlaceholderCount(vmi)
+				Expect(err).ToNot(HaveOccurred())
+				extraControllers, err := calculateExtraControllerCount(vmi, domainSpec, placeholderCount)
+				Expect(err).ToNot(HaveOccurred())
+				if extraControllers > 0 {
+					appendPCIeRootPortControllers(domainSpec, extraControllers)
+					domainSpec.XmlNS = ""
+				}
+				domainXML, err := xml.MarshalIndent(domainSpec, "", "\t")
+				Expect(err).ToNot(HaveOccurred())
+				return string(domainXML)
+			}
+
+			It("should restore the domain from the checkpointed memory state instead of cold-booting", func() {
+				vmi := newVMI(testNamespace, testVmName)
+				vmi.Annotations = map[string]string{MemoryRestoreAnnotation: stateFile()}
+
+				mockLibvirt.ConnectionEXPECT().LookupDomainByName(testDomainName).Return(nil, libvirt.Error{Code: libvirt.ERR_NO_DOMAIN})
+
+				setDomainExpectations(vmi)
+
+				mockLibvirt.ConnectionEXPECT().DomainRestoreFlags(vmi.Annotations[MemoryRestoreAnnotation], restoreXML(vmi), libvirt.DomainSaveRestoreFlags(0)).Return(nil)
+				mockLibvirt.ConnectionEXPECT().LookupDomainByName(testDomainName).DoAndReturn(mockDomainWithFreeExpectation)
+				mockLibvirt.DomainEXPECT().GetState().Return(libvirt.DOMAIN_RUNNING, 1, nil)
+
+				manager, _ := newLibvirtDomainManagerDefault()
+				newspec, err := manager.SyncVMI(vmi, true, &cmdv1.VirtualMachineOptions{VirtualMachineSMBios: &cmdv1.SMBios{}})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(newspec).ToNot(BeNil())
+
+				uid, ok := metadataCache.UID.Load()
+				Expect(ok).To(BeTrue())
+				Expect(uid).To(Equal(vmi.UID))
+			})
+
+			It("should honor a paused start when restoring from the checkpointed memory state", func() {
+				vmi := newVMI(testNamespace, testVmName)
+				strategy := v1.StartStrategyPaused
+				vmi.Spec.StartStrategy = &strategy
+				vmi.Annotations = map[string]string{MemoryRestoreAnnotation: stateFile()}
+
+				mockLibvirt.ConnectionEXPECT().LookupDomainByName(testDomainName).Return(nil, libvirt.Error{Code: libvirt.ERR_NO_DOMAIN})
+
+				setDomainExpectations(vmi)
+
+				// The restore comes back paused (DOMAIN_SAVE_PAUSED) and the paused
+				// intent is recorded, so SyncVMI must not resume the domain.
+				mockLibvirt.ConnectionEXPECT().DomainRestoreFlags(vmi.Annotations[MemoryRestoreAnnotation], restoreXML(vmi), libvirt.DOMAIN_SAVE_PAUSED).Return(nil)
+				mockLibvirt.ConnectionEXPECT().LookupDomainByName(testDomainName).DoAndReturn(mockDomainWithFreeExpectation)
+				mockLibvirt.DomainEXPECT().GetState().Return(libvirt.DOMAIN_PAUSED, 1, nil)
+
+				manager, _ := newLibvirtDomainManagerDefault()
+				newspec, err := manager.SyncVMI(vmi, true, &cmdv1.VirtualMachineOptions{VirtualMachineSMBios: &cmdv1.SMBios{}})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(newspec).ToNot(BeNil())
+
+				uid, ok := metadataCache.UID.Load()
+				Expect(ok).To(BeTrue())
+				Expect(uid).To(Equal(vmi.UID))
+			})
+
+			It("should adopt the domain when the restore fails, cold-starting a defined domain", func() {
+				vmi := newVMI(testNamespace, testVmName)
+				vmi.Annotations = map[string]string{MemoryRestoreAnnotation: stateFile()}
+
+				mockLibvirt.ConnectionEXPECT().LookupDomainByName(testDomainName).Return(nil, libvirt.Error{Code: libvirt.ERR_NO_DOMAIN})
+
+				setDomainExpectations(vmi)
+
+				mockLibvirt.ConnectionEXPECT().DomainRestoreFlags(vmi.Annotations[MemoryRestoreAnnotation], restoreXML(vmi), libvirt.DomainSaveRestoreFlags(0)).
+					Return(fmt.Errorf("simulated restore failure"))
+				mockLibvirt.ConnectionEXPECT().LookupDomainByName(testDomainName).DoAndReturn(mockDomainWithFreeExpectation)
+				mockLibvirt.DomainEXPECT().GetState().Return(libvirt.DOMAIN_SHUTDOWN, 1, nil)
+				mockLibvirt.DomainEXPECT().CreateWithFlags(libvirt.DOMAIN_NONE).Return(nil)
+
+				manager, _ := newLibvirtDomainManagerDefault()
+				newspec, err := manager.SyncVMI(vmi, true, &cmdv1.VirtualMachineOptions{VirtualMachineSMBios: &cmdv1.SMBios{}})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(newspec).ToNot(BeNil())
+
+				uid, ok := metadataCache.UID.Load()
+				Expect(ok).To(BeTrue())
+				Expect(uid).To(Equal(vmi.UID))
+			})
+
+			It("should cold boot when the annotated state file is gone", func() {
+				vmi := newVMI(testNamespace, testVmName)
+				vmi.Annotations = map[string]string{MemoryRestoreAnnotation: filepath.Join(testVirtShareDir, "gone-state")}
+
+				mockLibvirt.ConnectionEXPECT().LookupDomainByName(testDomainName).Return(nil, libvirt.Error{Code: libvirt.ERR_NO_DOMAIN})
+
+				setDomainExpectations(vmi)
+
+				mockLibvirt.DomainEXPECT().GetState().Return(libvirt.DOMAIN_SHUTDOWN, 1, nil)
+				mockLibvirt.DomainEXPECT().CreateWithFlags(libvirt.DOMAIN_NONE).Return(nil)
+
+				manager, _ := newLibvirtDomainManagerDefault()
+				newspec, err := manager.SyncVMI(vmi, true, &cmdv1.VirtualMachineOptions{VirtualMachineSMBios: &cmdv1.SMBios{}})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(newspec).ToNot(BeNil())
+			})
 		})
 
 		It("should define and start a new VirtualMachineInstance with userData", func() {

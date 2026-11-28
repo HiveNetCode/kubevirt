@@ -1636,11 +1636,17 @@ func (l *LibvirtDomainManager) lookupOrCreateVirDomain(
 			// A failed restore must degrade to a cold boot, never strand the
 			// instance in Error: a stale or torn state file is the expected end
 			// of a checkpoint's life, and the platform never knows which start
-			// will find one. A restore that half-landed (the domain was
-			// restored but the lookup failed) left a domain under the expected
-			// name — adopt it instead of defining a fresh one over it.
+			// will find one. restoreFromMemoryState defines the domain
+			// persistently before restoring, so a failed attempt leaves either a
+			// half-landed domain or the definition itself — adopt it: a live
+			// domain resumes as-is, a defined one is cold-started by the caller,
+			// which is exactly what a cold boot would have produced.
 			if existing, lookupErr := l.virConn.LookupDomainByName(domain.Spec.Name); lookupErr == nil {
-				logger.Reason(restoreErr).Warningf("memory restore failed for %q; adopting the restored domain", stateFile)
+				l.metadataCache.UID.Set(vmi.UID)
+				l.metadataCache.GracePeriod.Set(
+					api.GracePeriodMetadata{DeletionGracePeriodSeconds: converter.GracePeriodSeconds(vmi)},
+				)
+				logger.Reason(restoreErr).Warningf("memory restore failed for %q; adopting the existing domain", stateFile)
 				return existing, nil
 			}
 			logger.Reason(restoreErr).Warningf("memory restore failed for %q; cold-booting instead", stateFile)
@@ -1649,7 +1655,7 @@ func (l *LibvirtDomainManager) lookupOrCreateVirDomain(
 		}
 	}
 
-	if dom, err = l.allocateHotplugPorts(vmi, &domain.Spec); err != nil {
+	if dom, _, err = l.allocateHotplugPorts(vmi, &domain.Spec); err != nil {
 		logger.Reason(err).Error("failed to allocate hotplug ports")
 		return nil, err
 	}
@@ -1667,9 +1673,16 @@ func (l *LibvirtDomainManager) lookupOrCreateVirDomain(
 // restored domain. The guest resumes with its in-memory state against this
 // pod's devices — no cold boot, no cloud-init re-run.
 //
-// A failure here is not fatal: the caller degrades to a cold boot (or adopts a
-// half-restored domain), because a stale or torn state file is the expected end
-// of a checkpoint's life and must never strand the instance in Error.
+// The domain is defined persistently before the restore, with the same hotplug
+// port allocation a cold boot would run: a bare restore would create a
+// transient domain, which rejects the CONFIG changes disk and memory hotplug
+// requests carry, and the allocation renders the realized PCIe topology the
+// checkpoint was taken against.
+//
+// A failure here is not fatal: the caller adopts whatever the attempt left
+// behind — a half-landed domain, or the definition alone, which it cold-starts
+// — because a stale or torn state file is the expected end of a checkpoint's
+// life and must never strand the instance in Error.
 func (l *LibvirtDomainManager) restoreFromMemoryState(vmi *v1.VirtualMachineInstance, domain *api.Domain, stateFile string) (cli.VirDomain, error) {
 	logger := log.Log.Object(vmi)
 
@@ -1679,12 +1692,25 @@ func (l *LibvirtDomainManager) restoreFromMemoryState(vmi *v1.VirtualMachineInst
 		return nil, fmt.Errorf("creating the empty cloud-init ISO for the memory restore: %w", err)
 	}
 
-	xmlStr, err := util.BuildDomainSpecXML(vmi, &domain.Spec)
+	dom, xmlStr, err := l.allocateHotplugPorts(vmi, &domain.Spec)
 	if err != nil {
-		return nil, fmt.Errorf("rendering the domain XML for the memory restore: %w", err)
+		return nil, fmt.Errorf("allocating hotplug ports for the memory restore: %w", err)
+	}
+	defer dom.Free()
+
+	// A checkpoint saved with the domain running would otherwise come back
+	// running even when the VMI asks for a paused start. The paused intent is
+	// recorded before the restore so the caller's adoption of a half-landed
+	// domain honors it too.
+	if vmi.ShouldStartPaused() {
+		l.paused.add(vmi.UID)
+	}
+	var restoreFlags libvirt.DomainSaveRestoreFlags
+	if shouldStartPaused(vmi) {
+		restoreFlags |= libvirt.DOMAIN_SAVE_PAUSED
 	}
 
-	if err := l.virConn.DomainRestoreFlags(stateFile, xmlStr, 0); err != nil {
+	if err := l.virConn.DomainRestoreFlags(stateFile, xmlStr, restoreFlags); err != nil {
 		return nil, fmt.Errorf("restoring the domain memory state from %q: %w", stateFile, err)
 	}
 
@@ -1696,7 +1722,7 @@ func (l *LibvirtDomainManager) restoreFromMemoryState(vmi *v1.VirtualMachineInst
 		api.GracePeriodMetadata{DeletionGracePeriodSeconds: converter.GracePeriodSeconds(vmi)},
 	)
 
-	dom, err := l.virConn.LookupDomainByName(domain.Spec.Name)
+	dom, err = l.virConn.LookupDomainByName(domain.Spec.Name)
 	if err != nil {
 		return nil, fmt.Errorf("looking up the restored domain %q: %w", domain.Spec.Name, err)
 	}
@@ -1705,25 +1731,30 @@ func (l *LibvirtDomainManager) restoreFromMemoryState(vmi *v1.VirtualMachineInst
 	return dom, nil
 }
 
+// allocateHotplugPorts allocates the hotplug-capable PCIe topology for
+// domainSpec, defines the domain persistently from the rendered XML, and
+// returns the defined domain together with that XML. The memory restore path
+// reuses both: the XML is the restore's domain configuration, and the
+// definition is what a bare (transient) restore would lack.
 func (l *LibvirtDomainManager) allocateHotplugPorts(
 	vmi *v1.VirtualMachineInstance,
 	domainSpec *api.DomainSpec,
-) (cli.VirDomain, error) {
+) (cli.VirDomain, string, error) {
 	logger := log.Log.Object(vmi)
 
 	if !defaults.SupportsPCIeHotplug(&vmi.Spec) {
 		logger.Infof("Skipping hotplug port allocation: spec does not support PCIe topology")
-		return l.setDomainSpecWithHooks(vmi, domainSpec)
+		return l.defineDomainSpec(vmi, domainSpec)
 	}
 
 	placeholderCount, err := calculatePlaceholderCount(vmi)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	extraControllers, err := calculateExtraControllerCount(vmi, domainSpec, placeholderCount)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	logger.Infof("Allocating %d placeholder interfaces and %d direct controllers for hotplug (memory=%d unit=%s)",
@@ -1735,7 +1766,7 @@ func (l *LibvirtDomainManager) allocateHotplugPorts(
 
 	dom, err := network.WithNetworkIfacesResources(vmi, domainSpec, placeholderCount, setDomainFn)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	// When placeholderCount == 0, WithNetworkIfacesResources skips the
@@ -1744,7 +1775,7 @@ func (l *LibvirtDomainManager) allocateHotplugPorts(
 	if placeholderCount == 0 {
 		readBack, readErr := util.GetDomainSpecWithFlags(dom, libvirt.DOMAIN_XML_INACTIVE)
 		if readErr != nil {
-			return nil, readErr
+			return nil, "", readErr
 		}
 		readBack.Devices.DeepCopyInto(&domainSpec.Devices)
 	}
@@ -1762,12 +1793,12 @@ func (l *LibvirtDomainManager) allocateHotplugPorts(
 	if freeErr := dom.Free(); freeErr != nil {
 		err = errors.Join(err, freeErr)
 	}
-	dom, err = l.setDomainSpecWithHooks(vmi, domainSpec)
+	dom, xmlStr, err := l.defineDomainSpec(vmi, domainSpec)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	return dom, nil
+	return dom, xmlStr, nil
 }
 
 // calculatePlaceholderCount determines how many placeholder interfaces to use.
@@ -2320,6 +2351,23 @@ func (l *LibvirtDomainManager) ListAllDomains() ([]*api.Domain, error) {
 	}
 
 	return list, nil
+}
+
+// defineDomainSpec runs the sidecar and plugin domain hooks and defines the
+// domain from the rendered XML, returning the defined domain together with
+// that XML.
+func (l *LibvirtDomainManager) defineDomainSpec(vmi *v1.VirtualMachineInstance, domainSpec *api.DomainSpec) (cli.VirDomain, string, error) {
+	xmlStr, err := util.BuildDomainSpecXML(vmi, domainSpec)
+	if err != nil {
+		return nil, "", err
+	}
+
+	dom, err := util.SetDomainSpecStr(l.virConn, vmi, xmlStr)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return dom, xmlStr, nil
 }
 
 func (l *LibvirtDomainManager) setDomainSpecWithHooks(vmi *v1.VirtualMachineInstance, origSpec *api.DomainSpec) (cli.VirDomain, error) {
@@ -2964,13 +3012,20 @@ func isDomainPaused(dom cli.VirDomain) (bool, error) {
 		util.ConvReason(status, reason) == api.ReasonPausedUser, nil
 }
 
+// shouldStartPaused reports whether the domain should come up paused, mirroring
+// the create-flag decision below so a memory restore honors the same paused
+// intent a cold start would.
+func shouldStartPaused(vmi *v1.VirtualMachineInstance) bool {
+	if vmi.ShouldStartPaused() {
+		return true
+	}
+	return vmi.IsCPUDedicated() && vmi.Spec.Domain.CPU.IsolateEmulatorThread
+}
+
 func getDomainCreateFlags(vmi *v1.VirtualMachineInstance) libvirt.DomainCreateFlags {
 	flags := libvirt.DOMAIN_NONE
 
-	if vmi.ShouldStartPaused() {
-		flags |= libvirt.DOMAIN_START_PAUSED
-	}
-	if vmi.IsCPUDedicated() && vmi.Spec.Domain.CPU.IsolateEmulatorThread {
+	if shouldStartPaused(vmi) {
 		flags |= libvirt.DOMAIN_START_PAUSED
 	}
 	return flags
