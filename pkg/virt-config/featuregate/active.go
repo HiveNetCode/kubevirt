@@ -143,6 +143,18 @@ const (
 	// PasstBinding enables the use of passt core network binding
 	PasstBinding = "PasstBinding"
 
+	// Owner: hive-compute
+	// Alpha
+	//
+	// PasstUnconfined runs the compute container of passt VMIs unconfined.
+	// The passt backend's self-sandbox remounts / as unbindable, which the
+	// node's CRI AppArmor profile (cri-containerd.apparmor.d) denies with a
+	// mount(2) EPERM; unconfined is the escape hatch at the cost of also
+	// unconfining qemu and libvirt in the same container. Enable only where
+	// the node's AppArmor profile cannot be fixed; a custom node profile
+	// allowing only the sandbox's mount(2) (and userns) is the hardening path.
+	PasstUnconfined = "PasstUnconfined"
+
 	// Owner: @harshitgupta1337
 	// Alpha: v1.8.0
 	// This feature is disabled by default. When enabled, it allows using
@@ -318,6 +330,7 @@ func init() {
 	RegisterFeatureGate(FeatureGate{Name: UtilityVolumesGate, State: Alpha})
 	RegisterFeatureGate(FeatureGate{Name: ConfigurableHypervisor, State: Alpha})
 	RegisterFeatureGate(FeatureGate{Name: PasstBinding, State: Beta})
+	RegisterFeatureGate(FeatureGate{Name: PasstUnconfined, State: Alpha})
 	RegisterFeatureGate(FeatureGate{Name: IncrementalBackupGate, State: Alpha})
 	RegisterFeatureGate(FeatureGate{Name: PodSecondaryInterfaceNamingUpgrade, State: Beta})
 	RegisterFeatureGate(FeatureGate{Name: ExternalNetResourceInjection, State: Beta})
