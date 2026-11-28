@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/rhobs/operator-observability-toolkit/pkg/operatormetrics"
-	"k8s.io/client-go/tools/cache"
 	"kubevirt.io/client-go/log"
 
 	"kubevirt.io/kubevirt/pkg/monitoring/metrics/virt-handler/gpuinfo/podresources"
@@ -33,10 +32,13 @@ import (
 	kvgrpc "kubevirt.io/kubevirt/pkg/util/net/grpc"
 )
 
+// podResourcesSocket is a var, not a const, so tests can point it at a
+// fake pod-resources server.
+var podResourcesSocket = util.KubeletRoot + "/pod-resources/kubelet.sock"
+
 const (
-	podResourcesSocket = util.KubeletRoot + "/pod-resources/kubelet.sock"
-	refreshInterval    = 25 * time.Second
-	grpcTimeout        = 10 * time.Second
+	refreshInterval = 25 * time.Second
+	grpcTimeout     = 10 * time.Second
 )
 
 var (
@@ -59,7 +61,6 @@ type gpuInfoCache struct {
 	mu          sync.Mutex
 	allocations []GPUAllocation
 	nodeName    string
-	vmiInformer cache.SharedIndexInformer
 	lastRefresh time.Time
 }
 
@@ -89,10 +90,6 @@ func (c *gpuInfoCache) get() []GPUAllocation {
 }
 
 func (c *gpuInfoCache) fetchGPUAllocations() ([]GPUAllocation, error) {
-	if c.vmiInformer == nil {
-		return nil, nil
-	}
-
 	conn, err := kvgrpc.DialSocketWithTimeout(podResourcesSocket, int(grpcTimeout.Seconds()))
 	if err != nil {
 		return nil, err

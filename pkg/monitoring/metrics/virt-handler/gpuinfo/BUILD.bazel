@@ -14,7 +14,6 @@ go_library(
         "//pkg/util/net/grpc:go_default_library",
         "//staging/src/kubevirt.io/client-go/log:go_default_library",
         "//vendor/github.com/rhobs/operator-observability-toolkit/pkg/operatormetrics:go_default_library",
-        "//vendor/k8s.io/client-go/tools/cache:go_default_library",
     ],
 )
 
@@ -22,13 +21,16 @@ go_test(
     name = "go_default_test",
     srcs = [
         "collector_test.go",
+        "fetch_test.go",
         "gpuinfo_suite_test.go",
     ],
     embed = [":go_default_library"],
     race = "on",
     deps = [
+        "//pkg/monitoring/metrics/virt-handler/gpuinfo/podresources:go_default_library",
         "//staging/src/kubevirt.io/client-go/testutils:go_default_library",
         "//vendor/github.com/onsi/ginkgo/v2:go_default_library",
         "//vendor/github.com/onsi/gomega:go_default_library",
+        "//vendor/google.golang.org/grpc:go_default_library",
     ],
 )
