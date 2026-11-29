@@ -4682,8 +4682,12 @@ var _ = Describe("Template", func() {
 
 		DescribeTable("should set the correct appArmorProfile on the compute container", func(
 			getVMI func() *v1.VirtualMachineInstance,
+			unconfinedGateEnabled bool,
 			appArmorProfile *k8sv1.AppArmorProfile) {
 			config, kvStore, svc = configFactory(defaultArch)
+			if unconfinedGateEnabled {
+				enableFeatureGate(featuregate.PasstUnconfined)
+			}
 			vmi := getVMI()
 
 			pod, err := svc.RenderLaunchManifest(vmi)
@@ -4703,12 +4707,12 @@ var _ = Describe("Template", func() {
 				vmi := api.NewMinimalVMI("fake-vmi")
 				vmi.Status.RuntimeUser = uint64(nonRootUser)
 				return vmi
-			}, nil),
-			// The passt backend's self-sandbox remounts / as unbindable,
-			// which the node's CRI AppArmor profile (cri-containerd.
-			// apparmor.d) denies with a mount(2) EPERM, so passt VMIs run
-			// the compute container unconfined.
-			Entry("on a non-root virt-launcher with passt binding", func() *v1.VirtualMachineInstance {
+			}, false, nil),
+			// Running the compute container unconfined also unconfines qemu
+			// and libvirt in the same container, so it requires the explicit
+			// PasstUnconfined feature gate rather than being a default of the
+			// passt binding.
+			Entry("on a non-root virt-launcher with passt binding and the gate disabled", func() *v1.VirtualMachineInstance {
 				vmi := api.NewMinimalVMI("fake-vmi")
 				vmi.Status.RuntimeUser = uint64(nonRootUser)
 				vmi.Spec.Domain.Devices.Interfaces = []v1.Interface{{
@@ -4718,7 +4722,18 @@ var _ = Describe("Template", func() {
 					},
 				}}
 				return vmi
-			}, &k8sv1.AppArmorProfile{Type: k8sv1.AppArmorProfileTypeUnconfined}),
+			}, false, nil),
+			Entry("on a non-root virt-launcher with passt binding and the gate enabled", func() *v1.VirtualMachineInstance {
+				vmi := api.NewMinimalVMI("fake-vmi")
+				vmi.Status.RuntimeUser = uint64(nonRootUser)
+				vmi.Spec.Domain.Devices.Interfaces = []v1.Interface{{
+					Name: "default",
+					InterfaceBindingMethod: v1.InterfaceBindingMethod{
+						PasstBinding: &v1.InterfacePasstBinding{},
+					},
+				}}
+				return vmi
+			}, true, &k8sv1.AppArmorProfile{Type: k8sv1.AppArmorProfileTypeUnconfined}),
 		)
 
 		DescribeTable("should compute the correct security context", func(

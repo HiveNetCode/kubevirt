@@ -35,6 +35,10 @@ func (config *ClusterConfig) CPUManagerEnabled() bool {
 	return config.isFeatureGateEnabled(featuregate.CPUManager)
 }
 
+func (config *ClusterConfig) PasstUnconfinedEnabled() bool {
+	return config.isFeatureGateEnabled(featuregate.PasstUnconfined)
+}
+
 func (config *ClusterConfig) NUMAEnabled() bool {
 	return config.isFeatureGateEnabled(featuregate.NUMAFeatureGate)
 }
