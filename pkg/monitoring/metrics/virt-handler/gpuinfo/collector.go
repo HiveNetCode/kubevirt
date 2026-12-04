@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/rhobs/operator-observability-toolkit/pkg/operatormetrics"
-	"k8s.io/client-go/tools/cache"
 	"kubevirt.io/client-go/log"
 
 	"kubevirt.io/kubevirt/pkg/monitoring/metrics/virt-handler/gpuinfo/podresources"
@@ -59,7 +58,6 @@ type gpuInfoCache struct {
 	mu          sync.Mutex
 	allocations []GPUAllocation
 	nodeName    string
-	vmiInformer cache.SharedIndexInformer
 	lastRefresh time.Time
 }
 
@@ -89,10 +87,19 @@ func (c *gpuInfoCache) get() []GPUAllocation {
 }
 
 func (c *gpuInfoCache) fetchGPUAllocations() ([]GPUAllocation, error) {
-	if c.vmiInformer == nil {
-		return nil, nil
-	}
+	return FetchAllocations(context.Background())
+}
 
+// FetchAllocations reads the GPU devices kubelet's Pod Resources API reports as
+// allocated on this node, restricted to virt-launcher pods and nvidia.com/*
+// resources. It is the single reader of that socket: the metric collector above
+// and the VMI annotator in pkg/virt-handler/gpudevicereport both use it, so the
+// binding a scrape reports and the binding an instance carries can never
+// disagree.
+//
+// The node is implied — the socket is a node-local kubelet endpoint — so the
+// caller must already be running on the node it wants to observe.
+func FetchAllocations(ctx context.Context) ([]GPUAllocation, error) {
 	conn, err := kvgrpc.DialSocketWithTimeout(podResourcesSocket, int(grpcTimeout.Seconds()))
 	if err != nil {
 		return nil, err
@@ -100,7 +107,7 @@ func (c *gpuInfoCache) fetchGPUAllocations() ([]GPUAllocation, error) {
 	defer conn.Close()
 
 	client := podresources.NewPodResourcesListerClient(conn)
-	resp, err := client.List(context.Background(), &podresources.ListPodResourcesRequest{})
+	resp, err := client.List(ctx, &podresources.ListPodResourcesRequest{})
 	if err != nil {
 		return nil, err
 	}
