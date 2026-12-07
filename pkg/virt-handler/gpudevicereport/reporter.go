@@ -54,6 +54,17 @@ const (
 	// pin a human-readable form that a plugin upgrade would make wrong.
 	AnnotationDevices = "hivecompute.ai/gpu-devices"
 
+	// AnnotationNodeGPUUUIDs is the BDF -> GPU UUID map published on the Node.
+	// The node cannot derive it: the cards are bound to vfio-pci from boot, so
+	// the NVIDIA driver never loads and NVML never sees them. It is captured
+	// while the hardware is still visible (onboarding) or read from the hardware
+	// inventory, and this reporter only joins it onto the binding it reports.
+	//
+	// Absent or partial is normal: a slot missing from the map is reported with
+	// no UUID rather than a guess, and an absent map means no UUID is known at
+	// all. Nothing else depends on it.
+	AnnotationNodeGPUUUIDs = "hivecompute.ai/gpu-uuids"
+
 	// DefaultInterval is how often the binding is re-read and, when it changed,
 	// re-annotated. The socket is cheap to list and a binding only changes on
 	// allocation, migration or release, so this is a freshness bound, not a
@@ -63,9 +74,11 @@ const (
 	podPrefix = "virt-launcher-"
 )
 
-// device is one card, as the annotation encodes it.
+// device is one card, as the annotation encodes it. UUID is the hardware
+// identity the node was told about; it is omitted when unknown.
 type device struct {
 	PCIBDF   string `json:"pci_bdf"`
+	UUID     string `json:"uuid,omitempty"`
 	Resource string `json:"resource"`
 }
 
@@ -129,13 +142,14 @@ func (r *Reporter) reportOnce() {
 	for _, alloc := range allocations {
 		byPod[alloc.PodName] = append(byPod[alloc.PodName], alloc)
 	}
+	uuids := r.gpuUUIDs(ctx)
 
 	for _, obj := range r.vmiStore.List() {
 		vmi, ok := obj.(*v1.VirtualMachineInstance)
 		if !ok || vmi.Status.NodeName != r.nodeName || vmi.DeletionTimestamp != nil {
 			continue
 		}
-		if err := r.apply(ctx, vmi, devicesFor(byPod, podPrefix+vmi.Name+"-")); err != nil {
+		if err := r.apply(ctx, vmi, devicesFor(byPod, podsPrefix(vmi.Name), uuids)); err != nil {
 			log.Log.Object(vmi).Warningf("Failed to annotate GPU devices: %v", err)
 		}
 	}
@@ -145,14 +159,22 @@ func (r *Reporter) reportOnce() {
 // prefix. There is normally exactly one such pod; a migration briefly has two,
 // and both are reported rather than picking one, because the union is what the
 // node has allocated and dropping either would make the binding lie.
-func devicesFor(byPod map[string][]gpuinfo.GPUAllocation, prefix string) []device {
+func podsPrefix(vmiName string) string {
+	return podPrefix + vmiName + "-"
+}
+
+func devicesFor(byPod map[string][]gpuinfo.GPUAllocation, prefix string, uuids map[string]string) []device {
 	var devices []device
 	for pod, allocs := range byPod {
 		if !strings.HasPrefix(pod, prefix) {
 			continue
 		}
 		for _, alloc := range allocs {
-			devices = append(devices, device{PCIBDF: alloc.UUID, Resource: alloc.Resource})
+			devices = append(devices, device{
+				PCIBDF:   alloc.UUID,
+				UUID:     uuids[alloc.UUID],
+				Resource: alloc.Resource,
+			})
 		}
 	}
 	sort.Slice(devices, func(i, j int) bool {
@@ -162,6 +184,30 @@ func devicesFor(byPod map[string][]gpuinfo.GPUAllocation, prefix string) []devic
 		return devices[i].Resource < devices[j].Resource
 	})
 	return devices
+}
+
+// gpuUUIDs reads the BDF -> UUID map the node carries. A node that has no map,
+// or a read that fails, yields no UUIDs: the binding is still reported without
+// them, because the BDF is what the node can prove.
+func (r *Reporter) gpuUUIDs(ctx context.Context) map[string]string {
+	if r.nodeName == "" {
+		return nil
+	}
+	node, err := r.client.CoreV1().Nodes().Get(ctx, r.nodeName, metav1.GetOptions{})
+	if err != nil {
+		log.Log.Warningf("Failed to read the node's GPU UUID map: %v", err)
+		return nil
+	}
+	raw := node.Annotations[AnnotationNodeGPUUUIDs]
+	if raw == "" {
+		return nil
+	}
+	uuids := make(map[string]string)
+	if err := json.Unmarshal([]byte(raw), &uuids); err != nil {
+		log.Log.Warningf("Ignoring malformed %s on node %s: %v", AnnotationNodeGPUUUIDs, r.nodeName, err)
+		return nil
+	}
+	return uuids
 }
 
 // apply writes the binding onto the VMI, or clears it when the VMI holds no
