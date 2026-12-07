@@ -29,7 +29,6 @@ func TestDevicesFor(t *testing.T) {
 		name   string
 		byPod  map[string][]gpuinfo.GPUAllocation
 		prefix string
-		uuids  map[string]string
 		want   []device
 	}{
 		{
@@ -67,23 +66,6 @@ func TestDevicesFor(t *testing.T) {
 			},
 		},
 		{
-			// The node's BDF -> UUID map is joined onto the binding; a slot
-			// missing from the map keeps no UUID rather than a guess.
-			name: "known UUIDs join by BDF, unknown slots stay empty",
-			byPod: map[string][]gpuinfo.GPUAllocation{
-				"virt-launcher-a-xyz": {
-					{PodName: "virt-launcher-a-xyz", UUID: "0000:41:00.0", Resource: "nvidia.com/GB202"},
-					{PodName: "virt-launcher-a-xyz", UUID: "0000:81:00.0", Resource: "nvidia.com/GB202"},
-				},
-			},
-			prefix: "virt-launcher-a-",
-			uuids:  map[string]string{"0000:41:00.0": "GPU-3f2a1b4c"},
-			want: []device{
-				{PCIBDF: "0000:41:00.0", UUID: "GPU-3f2a1b4c", Resource: "nvidia.com/GB202"},
-				{PCIBDF: "0000:81:00.0", Resource: "nvidia.com/GB202"},
-			},
-		},
-		{
 			// "a" must not capture "ab"'s pod.
 			name: "another VMI's pod is not captured",
 			byPod: map[string][]gpuinfo.GPUAllocation{
@@ -96,7 +78,7 @@ func TestDevicesFor(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := devicesFor(tt.byPod, tt.prefix, tt.uuids)
+			got := devicesFor(tt.byPod, tt.prefix)
 			if len(got) != len(tt.want) {
 				t.Fatalf("got %d devices, want %d: %+v", len(got), len(tt.want), got)
 			}
