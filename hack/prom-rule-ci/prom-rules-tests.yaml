@@ -53,46 +53,54 @@ tests:
         alertname: VirtAPIDown
         exp_alerts:
           - exp_annotations:
-              summary: "No running virt-api pods were detected for the last 10 min."
+              summary: "No healthy virt-api pods were detected for the last 10 min."
+              description: "No running virt-api pods detected and no container waiting reasons reported."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtAPIDown"
             exp_labels:
               severity: "critical"
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       - eval_time: 15m
         alertname: VirtControllerDown
         exp_alerts:
           - exp_annotations:
-              summary: "No running virt-controller was detected for the last 10 min."
+              summary: "No healthy virt-controller was detected for the last 10 min."
+              description: "No running virt-controller pods detected and no container waiting reasons reported."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtControllerDown"
             exp_labels:
               severity: "critical"
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       - eval_time: 15m
         alertname: VirtOperatorDown
         exp_alerts:
           - exp_annotations:
-              summary: "No running virt-operator pods were detected for the last 10 min."
+              summary: "No healthy virt-operator pods were detected for the last 10 min."
+              description: "No running virt-operator pods detected and no container waiting reasons reported."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtOperatorDown"
             exp_labels:
               severity: "critical"
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       - eval_time: 15m
         alertname: VirtHandlerDown
         exp_alerts:
           - exp_annotations:
-              summary: "No running virt-handler pods were detected for the last 10 min."
+              summary: "No healthy virt-handler pods were detected for the last 10 min."
+              description: "No running virt-handler pods detected and no container waiting reasons reported."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtHandlerDown"
             exp_labels:
               severity: "critical"
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       # NoReady must not overlap with Down when there are no running pods
       - eval_time: 15m
         alertname: NoReadyVirtAPI
@@ -114,6 +122,261 @@ tests:
         alertname: VirtOperatorDown
         exp_alerts: [ ]
       - eval_time: 16m
+        alertname: VirtHandlerDown
+        exp_alerts: [ ]
+
+  # Virt*Down self-diagnosing: pods in Pending with ImagePullBackOff (withReason branch)
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Pending"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_container_status_waiting_reason{namespace="ci", pod="virt-api-1", container="virt-api", reason="ImagePullBackOff"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-handler-1", phase="Pending"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_container_status_waiting_reason{namespace="ci", pod="virt-handler-1", container="virt-handler", reason="ImagePullBackOff"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_info{namespace="ci", pod="virt-handler-1", node="node01"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: VirtAPIDown
+        exp_alerts: [ ]
+      - eval_time: 8m
+        alertname: VirtHandlerDown
+        exp_alerts: [ ]
+      - eval_time: 10m
+        alertname: VirtAPIDown
+        exp_alerts:
+          - exp_annotations:
+              summary: "No healthy virt-api pods were detected for the last 10 min."
+              description: "Pod virt-api-1 is unhealthy (reason: ImagePullBackOff)."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtAPIDown"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-api-1"
+              reason: "ImagePullBackOff"
+      - eval_time: 10m
+        alertname: VirtHandlerDown
+        exp_alerts:
+          - exp_annotations:
+              summary: "No healthy virt-handler pods were detected for the last 10 min."
+              description: "Pod virt-handler-1 on node node01 is unhealthy (reason: ImagePullBackOff)."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtHandlerDown"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-handler-1"
+              reason: "ImagePullBackOff"
+              node: "node01"
+
+  # Virt*Down: CrashLoopBackOff with pod phase=Running — alert must still fire
+  # A container in CrashLoopBackOff is non-functional regardless of pod phase.
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-controller-1", phase="Running"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_container_status_waiting_reason{namespace="ci", pod="virt-controller-1", container="virt-controller", reason="CrashLoopBackOff"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: VirtControllerDown
+        exp_alerts: [ ]
+      - eval_time: 10m
+        alertname: VirtControllerDown
+        exp_alerts:
+          - exp_annotations:
+              summary: "No healthy virt-controller was detected for the last 10 min."
+              description: "Pod virt-controller-1 is unhealthy (reason: CrashLoopBackOff)."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtControllerDown"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-controller-1"
+              reason: "CrashLoopBackOff"
+
+  # Virt*Down must NOT fire when a healthy ready peer remains.
+  # Partial failure belongs to LowReadyVirt*Count (warning), not Virt*Down.
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Running"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_container_status_waiting_reason{namespace="ci", pod="virt-api-1", container="virt-api", reason="CrashLoopBackOff"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kubevirt_virt_api_ready_status{namespace="ci", pod="virt-api-1"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-2", phase="Running"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kubevirt_virt_api_ready_status{namespace="ci", pod="virt-api-2"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: VirtAPIDown
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: LowReadyVirtAPICount
+        exp_alerts:
+          - exp_annotations:
+              summary: "Some virt-api pods are running but not ready."
+              description: "virt-api pod virt-api-1 has been running but not ready for more than 10 minutes."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/LowReadyVirtAPICount"
+            exp_labels:
+              severity: "warning"
+              operator_health_impact: "warning"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-api-1"
+
+  # Virt*Down: multi-reason dedup — topk(1) picks exactly one reason per pod.
+  # ErrImagePull and ImagePullBackOff are the same root cause at different retry
+  # stages; firing two alerts for the same pod would cause alert fatigue.
+  # ErrImagePull has a higher value (2 vs 1) so topk deterministically selects it.
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-operator-1", phase="Pending"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_container_status_waiting_reason{namespace="ci", pod="virt-operator-1", container="virt-operator", reason="ErrImagePull"}'
+        values: "2 2 2 2 2 2 2 2 2 2 2 2 2 2 2"
+      - series: 'kube_pod_container_status_waiting_reason{namespace="ci", pod="virt-operator-1", container="virt-operator", reason="ImagePullBackOff"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: VirtOperatorDown
+        exp_alerts:
+          - exp_annotations:
+              summary: "No healthy virt-operator pods were detected for the last 10 min."
+              description: "Pod virt-operator-1 is unhealthy (reason: ErrImagePull)."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtOperatorDown"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-operator-1"
+              reason: "ErrImagePull"
+
+  # Virt*Down: pod in Failed phase with waiting_reason (fix #6/#7 — no gap)
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Failed"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_container_status_waiting_reason{namespace="ci", pod="virt-api-1", container="virt-api", reason="CrashLoopBackOff"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+
+    alert_rule_test:
+      # Pod is Failed, has waiting_reason — withReason branch should fire (not suppressed)
+      - eval_time: 10m
+        alertname: VirtAPIDown
+        exp_alerts:
+          - exp_annotations:
+              summary: "No healthy virt-api pods were detected for the last 10 min."
+              description: "Pod virt-api-1 is unhealthy (reason: CrashLoopBackOff)."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtAPIDown"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-api-1"
+              reason: "CrashLoopBackOff"
+
+  # Virt*Down: pod in Failed phase without waiting_reason (fallback fires)
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-controller-1", phase="Failed"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+
+    alert_rule_test:
+      # Pod is Failed, no waiting_reason — fallback should fire
+      - eval_time: 10m
+        alertname: VirtControllerDown
+        exp_alerts:
+          - exp_annotations:
+              summary: "No healthy virt-controller was detected for the last 10 min."
+              description: "No running virt-controller pods detected and no container waiting reasons reported."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtControllerDown"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+
+  # Virt*Down: alert resolves when waiting_reason disappears and pod becomes Running.
+  # The waiting_reason series is present for 12m, then absent (value 0) from 12m onward
+  # while the pod transitions to Running.
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Pending"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0"
+      - series: 'kube_pod_container_status_waiting_reason{namespace="ci", pod="virt-api-1", container="virt-api", reason="ImagePullBackOff"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0"
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Running"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1"
+
+    alert_rule_test:
+      # Alert fires while pod is Pending+ImagePullBackOff
+      - eval_time: 10m
+        alertname: VirtAPIDown
+        exp_alerts:
+          - exp_annotations:
+              summary: "No healthy virt-api pods were detected for the last 10 min."
+              description: "Pod virt-api-1 is unhealthy (reason: ImagePullBackOff)."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtAPIDown"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-api-1"
+              reason: "ImagePullBackOff"
+      # Alert resolves after pod transitions to Running and waiting_reason drops to 0
+      - eval_time: 22m
+        alertname: VirtAPIDown
+        exp_alerts: [ ]
+
+  # Virt*Down: happy path — all components Running, no waiting reasons.
+  # No Virt*Down alert should fire.
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Running"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-controller-1", phase="Running"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-operator-1", phase="Running"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-handler-1", phase="Running"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: VirtAPIDown
+        exp_alerts: [ ]
+      - eval_time: 12m
+        alertname: VirtControllerDown
+        exp_alerts: [ ]
+      - eval_time: 12m
+        alertname: VirtOperatorDown
+        exp_alerts: [ ]
+      - eval_time: 12m
         alertname: VirtHandlerDown
         exp_alerts: [ ]
 
@@ -271,12 +534,15 @@ tests:
         exp_alerts:
           - exp_annotations:
               summary: "Some virt controllers are running but not ready."
+              description: "virt-controller pod virt-controller-2 has been running but not ready for more than 10 minutes."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/LowReadyVirtControllersCount"
             exp_labels:
               severity: "warning"
               operator_health_impact: "warning"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-controller-2"
 
   # Some virt operators are not ready
   - interval: 1m
@@ -300,12 +566,15 @@ tests:
         exp_alerts:
           - exp_annotations:
               summary: "Some virt-operators are running but not ready."
+              description: "virt-operator pod virt-operator-2 has been running but not ready for more than 10 minutes."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/LowReadyVirtOperatorsCount"
             exp_labels:
               severity: "warning"
               operator_health_impact: "warning"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-operator-2"
 
   # Some virt-api pods are not ready
   - interval: 1m
@@ -329,12 +598,15 @@ tests:
         exp_alerts:
           - exp_annotations:
               summary: "Some virt-api pods are running but not ready."
+              description: "virt-api pod virt-api-2 has been running but not ready for more than 10 minutes."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/LowReadyVirtAPICount"
             exp_labels:
               severity: "warning"
               operator_health_impact: "warning"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-api-2"
 
   # All virt-api are not ready
   - interval: 1m
@@ -361,6 +633,10 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+      - eval_time: 10m
+        alertname: VirtAPIDown
+        exp_alerts: [ ]
       - eval_time: 10m
         alertname: LowReadyVirtAPICount
         exp_alerts: [ ]
@@ -380,6 +656,10 @@ tests:
         values: '1+0x11'
       - series: 'kube_pod_status_ready{namespace="ci", pod="virt-handler-2", condition="true"}'
         values: '0+0x11'
+      - series: 'kube_pod_info{namespace="ci", pod="virt-handler-1", node="node-1"}'
+        values: '1+0x11'
+      - series: 'kube_pod_info{namespace="ci", pod="virt-handler-2", node="node-2"}'
+        values: '1+0x11'
 
     alert_rule_test:
       - eval_time: 10m
@@ -387,12 +667,16 @@ tests:
         exp_alerts:
           - exp_annotations:
               summary: "Some virt-handlers are running but not ready."
+              description: "virt-handler pod virt-handler-2 on node node-2 has been running but not ready for more than 10 minutes."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/LowReadyVirtHandlerCount"
             exp_labels:
               severity: "warning"
               operator_health_impact: "warning"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+              pod: "virt-handler-2"
+              node: "node-2"
 
   # All virt-handlers are not ready
   - interval: 1m
@@ -419,6 +703,10 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+      - eval_time: 10m
+        alertname: VirtHandlerDown
+        exp_alerts: [ ]
       - eval_time: 10m
         alertname: LowReadyVirtHandlerCount
         exp_alerts: [ ]
@@ -475,6 +763,10 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+      - eval_time: 10m
+        alertname: VirtControllerDown
+        exp_alerts: [ ]
       - eval_time: 10m
         alertname: LowReadyVirtControllersCount
         exp_alerts: [ ]
@@ -489,7 +781,6 @@ tests:
         values: "0 0 0 0 0 0 0 0 0 0"
 
     alert_rule_test:
-      # no alert before 10 minutes
       - eval_time: 9m
         alertname: NoReadyVirtController
         exp_alerts: [ ]
@@ -503,13 +794,15 @@ tests:
         alertname: VirtControllerDown
         exp_alerts:
           - exp_annotations:
-              summary: "No running virt-controller was detected for the last 10 min."
+              summary: "No healthy virt-controller was detected for the last 10 min."
+              description: "No running virt-controller pods detected and no container waiting reasons reported."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtControllerDown"
             exp_labels:
               severity: "critical"
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
   # Scaled to 0: falls back to the Deployment's replica count.
   - interval: 1m
@@ -525,13 +818,15 @@ tests:
         alertname: VirtOperatorDown
         exp_alerts:
           - exp_annotations:
-              summary: "No running virt-operator pods were detected for the last 10 min."
+              summary: "No healthy virt-operator pods were detected for the last 10 min."
+              description: "No running virt-operator pods detected and no container waiting reasons reported."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtOperatorDown"
             exp_labels:
               severity: "critical"
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       - eval_time: 10m
         alertname: NoReadyVirtOperator
         exp_alerts:
@@ -543,6 +838,7 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
   # Scaled to 0: falls back to the DaemonSet's ready count.
   - interval: 1m
@@ -558,13 +854,15 @@ tests:
         alertname: VirtHandlerDown
         exp_alerts:
           - exp_annotations:
-              summary: "No running virt-handler pods were detected for the last 10 min."
+              summary: "No healthy virt-handler pods were detected for the last 10 min."
+              description: "No running virt-handler pods detected and no container waiting reasons reported."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtHandlerDown"
             exp_labels:
               severity: "critical"
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
   # App stops self-reporting (own scrape down) but pod is still Running: real not-ready, must fire.
   - interval: 1m
@@ -597,6 +895,7 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
   # kube-state-metrics gap, but virt-controller is healthy: must not fire.
   - interval: 1m
@@ -624,6 +923,128 @@ tests:
         alertname: VirtControllerDown
         exp_alerts: [ ]
 
+  # No virt-controller is leading
+  - interval: 1m
+    input_series:
+      - series: 'kubevirt_virt_controller_leading_status{namespace="ci", pod="virt-controller-1"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0"
+      - series: 'kubevirt_virt_controller_leading_status{namespace="ci", pod="virt-controller-2"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0"
+
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: NoLeadingVirtController
+        exp_alerts: [ ]
+      - eval_time: 10m
+        alertname: NoLeadingVirtController
+        exp_alerts:
+          - exp_annotations:
+              summary: "No leading virt-controller was detected for the last 10 min."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/NoLeadingVirtController"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+
+  # A virt-controller is leading
+  - interval: 1m
+    input_series:
+      - series: 'kubevirt_virt_controller_leading_status{namespace="ci", pod="virt-controller-1"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kubevirt_virt_controller_leading_status{namespace="ci", pod="virt-controller-2"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0"
+
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: NoLeadingVirtController
+        exp_alerts: [ ]
+
+  # No virt-controller is leading (stale metrics)
+  - interval: 1m
+    input_series:
+      - series: 'kubevirt_virt_controller_leading_status{namespace="ci", pod="virt-controller-1"}'
+        values: "stale stale stale stale stale stale stale stale stale stale"
+
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: NoLeadingVirtController
+        exp_alerts: [ ]
+      - eval_time: 10m
+        alertname: NoLeadingVirtController
+        exp_alerts:
+          - exp_annotations:
+              summary: "No leading virt-controller was detected for the last 10 min."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/NoLeadingVirtController"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+
+  # No virt-operator is leading
+  - interval: 1m
+    input_series:
+      - series: 'kubevirt_virt_operator_leading_status{namespace="ci", pod="virt-operator-1"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0"
+      - series: 'kubevirt_virt_operator_leading_status{namespace="ci", pod="virt-operator-2"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0"
+
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: NoLeadingVirtOperator
+        exp_alerts: [ ]
+      - eval_time: 10m
+        alertname: NoLeadingVirtOperator
+        exp_alerts:
+          - exp_annotations:
+              summary: "No leading virt-operator was detected for the last 10 min."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/NoLeadingVirtOperator"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+
+  # A virt-operator is leading
+  - interval: 1m
+    input_series:
+      - series: 'kubevirt_virt_operator_leading_status{namespace="ci", pod="virt-operator-1"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'kubevirt_virt_operator_leading_status{namespace="ci", pod="virt-operator-2"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0"
+
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: NoLeadingVirtOperator
+        exp_alerts: [ ]
+
+  # No virt-operator is leading (stale metrics)
+  - interval: 1m
+    input_series:
+      - series: 'kubevirt_virt_operator_leading_status{namespace="ci", pod="virt-operator-1"}'
+        values: "stale stale stale stale stale stale stale stale stale stale"
+
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: NoLeadingVirtOperator
+        exp_alerts: [ ]
+      - eval_time: 10m
+        alertname: NoLeadingVirtOperator
+        exp_alerts:
+          - exp_annotations:
+              summary: "No leading virt-operator was detected for the last 10 min."
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/NoLeadingVirtOperator"
+            exp_labels:
+              severity: "critical"
+              operator_health_impact: "critical"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
+
   # All virt operators are not ready (ImagePullBackOff).
   # "up" confirms the outage, so VirtOperatorDown fires, not NoReady.
   - interval: 1m
@@ -650,20 +1071,22 @@ tests:
         alertname: VirtOperatorDown
         exp_alerts:
           - exp_annotations:
-              summary: "No running virt-operator pods were detected for the last 10 min."
+              summary: "No healthy virt-operator pods were detected for the last 10 min."
+              description: "No running virt-operator pods detected and no container waiting reasons reported."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/VirtOperatorDown"
             exp_labels:
               severity: "critical"
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
   # All virt operators are not ready
   - interval: 1m
     input_series:
       - series: 'kubevirt_virt_operator_ready_status{namespace="ci", pod="virt-operator-1"}'
         values: "0x10"
-      - series: 'kube_pod_status_ready{namespace="ci", pod="virt-operator-1"}'
+      - series: 'kube_pod_status_ready{namespace="ci", pod="virt-operator-1", condition="true"}'
         values: "0x10"
       - series: 'kube_pod_status_phase{namespace="ci", pod="virt-operator-1", phase="Running"}'
         values: "1x10"
@@ -684,6 +1107,7 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       - eval_time: 10m
         alertname: LowReadyVirtOperatorsCount
         exp_alerts: [ ]
@@ -693,7 +1117,7 @@ tests:
     input_series:
       - series: 'kubevirt_virt_operator_ready_status{namespace="ci", pod="virt-operator-1"}'
         values: "0x10"
-      - series: 'kube_pod_status_ready{namespace="ci", pod="virt-operator-1"}'
+      - series: 'kube_pod_status_ready{namespace="ci", pod="virt-operator-1", condition="true"}'
         values: "1x10"
       - series: 'kube_pod_status_phase{namespace="ci", pod="virt-operator-1", phase="Running"}'
         values: "1x10"
@@ -714,6 +1138,7 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       - eval_time: 10m
         alertname: LowReadyVirtOperatorsCount
         exp_alerts: [ ]
@@ -744,6 +1169,7 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       - eval_time: 10m
         alertname: LowReadyVirtOperatorsCount
         exp_alerts: [ ]
@@ -762,6 +1188,40 @@ tests:
         alertname: NoReadyVirtOperator
         exp_alerts: [ ]
 
+
+  # Absent ready_status metric (e.g. scrape failure) must NOT trigger false positive
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-handler-1", phase="Running"}'
+        values: '1+0x11'
+      - series: 'kube_pod_status_ready{namespace="ci", pod="virt-handler-1", condition="true"}'
+        values: '1+0x11'
+      - series: 'kube_pod_info{namespace="ci", pod="virt-handler-1", node="node-1"}'
+        values: '1+0x11'
+
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: NoReadyVirtHandler
+        exp_alerts: [ ]
+      - eval_time: 10m
+        alertname: LowReadyVirtHandlerCount
+        exp_alerts: [ ]
+
+  # Absent ready_status for virt-api must NOT trigger false positive
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Running"}'
+        values: '1+0x11'
+      - series: 'kube_pod_status_ready{namespace="ci", pod="virt-api-1", condition="true"}'
+        values: '1+0x11'
+
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: NoReadyVirtAPI
+        exp_alerts: [ ]
+      - eval_time: 10m
+        alertname: LowReadyVirtAPICount
+        exp_alerts: [ ]
 
   # Burst REST errors
   # values: '0+10x20' == values: "0 10 20 30 40 ... 190"
@@ -803,6 +1263,7 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       - eval_time: 20m
         alertname: VirtOperatorRESTErrorsBurst
         exp_alerts:
@@ -814,6 +1275,7 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       - eval_time: 20m
         alertname: VirtHandlerRESTErrorsBurst
         exp_alerts:
@@ -825,6 +1287,7 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
       - eval_time: 20m
         alertname: VirtApiRESTErrorsBurst
         exp_alerts:
@@ -836,6 +1299,7 @@ tests:
               operator_health_impact: "critical"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
 
   # Some nodes without KVM resources
@@ -859,6 +1323,7 @@ tests:
               operator_health_impact: "warning"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
   # All nodes without KVM resources
   - interval: 1m
@@ -881,6 +1346,7 @@ tests:
               operator_health_impact: "warning"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
   # Two nodes with KVM resources
   - interval: 1m
@@ -892,6 +1358,28 @@ tests:
 
     alert_rule_test:
       - eval_time: 5m
+        alertname: LowKVMNodesCount
+        exp_alerts: []
+
+  # Single node with KVM (SNO) - must not fire; live migration is not expected
+  - interval: 1m
+    input_series:
+      - series: 'kube_node_status_allocatable{resource="devices_kubevirt_io_kvm", node="sno"}'
+        values: "110 110 110 110 110 110"
+
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LowKVMNodesCount
+        exp_alerts: []
+
+  # Single node without KVM (SNO) - must not fire; the rule requires allocatable nodes > 1
+  - interval: 1m
+    input_series:
+      - series: 'kube_node_status_allocatable{resource="devices_kubevirt_io_kvm", node="sno"}'
+        values: "0 0 0 0 0 0 0"
+
+    alert_rule_test:
+      - eval_time: 6m
         alertname: LowKVMNodesCount
         exp_alerts: []
 
@@ -944,6 +1432,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-evict-nonmigratable"
+              vm: "vm-evict-nonmigratable"
               namespace: "ns-test"
               node: "node1"
 
@@ -1013,6 +1502,69 @@ tests:
             value: 103706112
           - labels: 'vmi:kubevirt_vmi_memory_used_bytes:sum{container="virt-handler", name="vm-example-2", namespace="default", node="node-1"}'
             value: 234329980
+
+  - interval: 1m
+    input_series:
+      - series: 'kubevirt_vmi_gpu_info{node="node-1", namespace="default", pod="virt-launcher-vm-gpu-1", name="vm-gpu-1", resource="nvidia.com/GA100", uuid="GPU-owned-by-vmi"}'
+        values: "1 1 1"
+      - series: 'DCGM_FI_DEV_MEM_COPY_UTIL{UUID="GPU-owned-by-vmi", gpu="0", device="nvidia0", modelName="NVIDIA A100", Hostname="node-1", pci_bus_id="00000000:07:00.0"}'
+        values: "42 42 42"
+      - series: 'DCGM_FI_DEV_FB_FREE{UUID="GPU-owned-by-vmi", gpu="0", device="nvidia0", modelName="NVIDIA A100", Hostname="node-1", pci_bus_id="00000000:07:00.0"}'
+        values: "30000 30000 30000"
+      - series: 'DCGM_FI_DEV_FB_USED{UUID="GPU-owned-by-vmi", gpu="0", device="nvidia0", modelName="NVIDIA A100", Hostname="node-1", pci_bus_id="00000000:07:00.0"}'
+        values: "10000 10000 10000"
+      - series: 'DCGM_FI_DEV_GPU_UTIL{UUID="GPU-owned-by-vmi", gpu="0", device="nvidia0", modelName="NVIDIA A100", Hostname="node-1", pci_bus_id="00000000:07:00.0"}'
+        values: "75 75 75"
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{UUID="GPU-owned-by-vmi", gpu="0", device="nvidia0", modelName="NVIDIA A100", Hostname="node-1", pci_bus_id="00000000:07:00.0"}'
+        values: "0.6 0.6 0.6"
+      # Duplicate scrape of the same GPU (same UUID, different exporter-specific labels).
+      # max by(UUID) must collapse these so the recording rules do not silently double the value.
+      - series: 'DCGM_FI_DEV_MEM_COPY_UTIL{UUID="GPU-owned-by-vmi", gpu="0", device="nvidia0", modelName="NVIDIA A100", Hostname="node-2", pci_bus_id="00000000:07:00.0"}'
+        values: "42 42 42"
+      - series: 'DCGM_FI_DEV_FB_FREE{UUID="GPU-owned-by-vmi", gpu="0", device="nvidia0", modelName="NVIDIA A100", Hostname="node-2", pci_bus_id="00000000:07:00.0"}'
+        values: "30000 30000 30000"
+      - series: 'DCGM_FI_DEV_FB_USED{UUID="GPU-owned-by-vmi", gpu="0", device="nvidia0", modelName="NVIDIA A100", Hostname="node-2", pci_bus_id="00000000:07:00.0"}'
+        values: "10000 10000 10000"
+      - series: 'DCGM_FI_DEV_GPU_UTIL{UUID="GPU-owned-by-vmi", gpu="0", device="nvidia0", modelName="NVIDIA A100", Hostname="node-2", pci_bus_id="00000000:07:00.0"}'
+        values: "75 75 75"
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{UUID="GPU-owned-by-vmi", gpu="0", device="nvidia0", modelName="NVIDIA A100", Hostname="node-2", pci_bus_id="00000000:07:00.0"}'
+        values: "0.6 0.6 0.6"
+      - series: 'DCGM_FI_DEV_MEM_COPY_UTIL{UUID="GPU-unused", gpu="1", device="nvidia1", modelName="NVIDIA A100", Hostname="node-1", pci_bus_id="00000000:08:00.0"}'
+        values: "99 99 99"
+      - series: 'DCGM_FI_DEV_FB_FREE{UUID="GPU-unused", gpu="1", device="nvidia1", modelName="NVIDIA A100", Hostname="node-1", pci_bus_id="00000000:08:00.0"}'
+        values: "99 99 99"
+      - series: 'DCGM_FI_DEV_FB_USED{UUID="GPU-unused", gpu="1", device="nvidia1", modelName="NVIDIA A100", Hostname="node-1", pci_bus_id="00000000:08:00.0"}'
+        values: "99 99 99"
+      - series: 'DCGM_FI_DEV_GPU_UTIL{UUID="GPU-unused", gpu="1", device="nvidia1", modelName="NVIDIA A100", Hostname="node-1", pci_bus_id="00000000:08:00.0"}'
+        values: "99 99 99"
+      - series: 'DCGM_FI_PROF_GR_ENGINE_ACTIVE{UUID="GPU-unused", gpu="1", device="nvidia1", modelName="NVIDIA A100", Hostname="node-1", pci_bus_id="00000000:08:00.0"}'
+        values: "0.99 0.99 0.99"
+    promql_expr_test:
+      - expr: 'vmi:kubevirt_vmi_gpu_mem_copy_utilization_ratio:sum'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'vmi:kubevirt_vmi_gpu_mem_copy_utilization_ratio:sum{namespace="default", name="vm-gpu-1", node="node-1", uuid="GPU-owned-by-vmi", resource="nvidia.com/GA100"}'
+            value: 0.42
+      - expr: 'vmi:kubevirt_vmi_gpu_fb_free:sum'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'vmi:kubevirt_vmi_gpu_fb_free:sum{namespace="default", name="vm-gpu-1", node="node-1", uuid="GPU-owned-by-vmi", resource="nvidia.com/GA100"}'
+            value: 31457280000
+      - expr: 'vmi:kubevirt_vmi_gpu_fb_used:sum'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'vmi:kubevirt_vmi_gpu_fb_used:sum{namespace="default", name="vm-gpu-1", node="node-1", uuid="GPU-owned-by-vmi", resource="nvidia.com/GA100"}'
+            value: 10485760000
+      - expr: 'vmi:kubevirt_vmi_gpu_utilization_ratio:sum'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'vmi:kubevirt_vmi_gpu_utilization_ratio:sum{namespace="default", name="vm-gpu-1", node="node-1", uuid="GPU-owned-by-vmi", resource="nvidia.com/GA100"}'
+            value: 0.75
+      - expr: 'vmi:kubevirt_vmi_gpu_gr_engine_active_ratio:sum'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'vmi:kubevirt_vmi_gpu_gr_engine_active_ratio:sum{namespace="default", name="vm-gpu-1", node="node-1", uuid="GPU-owned-by-vmi", resource="nvidia.com/GA100"}'
+            value: 0.6
 
   # Mass Failed virt-launcher pods should trigger critical alert after 10m
   - interval: 1m
@@ -1089,6 +1641,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               vmi: vmi-example-1
+              vm: vmi-example-1
               namespace: namespace-example-1
       - eval_time: 24h
         alertname: KubeVirtVMIExcessiveMigrations
@@ -1103,6 +1656,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               vmi: vmi-example-1
+              vm: vmi-example-1
               namespace: namespace-example-1
       # will need to evaluate 24h after the alert is triggered to disregard the increases and clear the alert.
       - eval_time: 30h
@@ -1141,6 +1695,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               vmi: vmi-example-1
+              vm: vmi-example-1
               namespace: namespace-example-1
 
 
@@ -1169,6 +1724,7 @@ tests:
               kubernetes_operator_component: "kubevirt"
               kubernetes_operator_part_of: "kubevirt"
               operator_health_impact: "critical"
+              namespace: "ci"
 
       # has kvm allocatable and schedulable label
       - eval_time: 7m
@@ -1187,6 +1743,7 @@ tests:
               kubernetes_operator_component: "kubevirt"
               kubernetes_operator_part_of: "kubevirt"
               operator_health_impact: "critical"
+              namespace: "ci"
 
   - interval: 1m
     input_series:
@@ -1212,6 +1769,7 @@ tests:
               kubernetes_operator_component: "kubevirt"
               kubernetes_operator_part_of: "kubevirt"
               operator_health_impact: "critical"
+              namespace: "ci"
 
       # has schedulable label and emulation enabled
       - eval_time: 8m
@@ -1230,6 +1788,7 @@ tests:
               kubernetes_operator_component: "kubevirt"
               kubernetes_operator_part_of: "kubevirt"
               operator_health_impact: "critical"
+              namespace: "ci"
 
   # Test case: node has schedulable label but is unschedulable
   - interval: 1m
@@ -1256,6 +1815,7 @@ tests:
               kubernetes_operator_component: "kubevirt"
               kubernetes_operator_part_of: "kubevirt"
               operator_health_impact: "critical"
+              namespace: "ci"
 
   # Deprecated APIs being requested.
   - interval: 1m
@@ -1281,6 +1841,7 @@ tests:
               operator_health_impact: "none"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
               resource: "virtualmachines"
               group: "kubevirt.io"
               version: "v1alpha3"
@@ -1296,6 +1857,7 @@ tests:
               operator_health_impact: "none"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
               resource: "virtualmachines"
               group: "kubevirt.io"
               version: "v1alpha3"
@@ -1327,20 +1889,50 @@ tests:
   - interval: 1m
     input_series:
       # time:   0   1   2   3
-      - series: 'kubevirt_vmi_guest_load_1m{namespace="testns",name="vm1"}'
+      - series: 'kubevirt_vmi_guest_load_1m{namespace="testns",name="vm1",node="node1",pod="virt-handler-node1",container="virt-handler",kubernetes_vmi_label_kubevirt_io_domain="vm1"}'
         values: '0  12  25  5'
-      - series: 'kubevirt_vmi_vcpu_seconds_total{namespace="testns",name="vm1",id="0"}'
+      - series: 'kubevirt_vmi_vcpu_seconds_total{namespace="testns",name="vm1",node="node1",pod="virt-handler-node1",container="virt-handler",kubernetes_vmi_label_kubevirt_io_domain="vm1",id="0",state="running"}'
         values: '0  0   0   0'
-      - series: 'kubevirt_vmi_vcpu_seconds_total{namespace="testns",name="vm1",id="1"}'
+      - series: 'kubevirt_vmi_vcpu_seconds_total{namespace="testns",name="vm1",node="node1",pod="virt-handler-node1",container="virt-handler",kubernetes_vmi_label_kubevirt_io_domain="vm1",id="1",state="running"}'
         values: '0  0   0   0'   # values irrelevant. only series presence counts
 
+    promql_expr_test:
+      - expr: 'vmi:kubevirt_vmi_guest_queue_length:sum'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'vmi:kubevirt_vmi_guest_queue_length:sum{name="vm1",namespace="testns"}'
+            value: 10
+      - expr: 'vmi:kubevirt_vmi_guest_queue_length:sum'
+        eval_time: 2m
+        exp_samples:
+          - labels: 'vmi:kubevirt_vmi_guest_queue_length:sum{name="vm1",namespace="testns"}'
+            value: 23
+
     alert_rule_test:
-      # at 1m: queue = 12 – 2 = 10  -> below 20
+      # at 1m: queue = 12 – 2 = 10  -> Warning threshold (>10), below Critical (>20)
+      - eval_time: 1m
+        alertname: GuestVCPUQueueHighWarning
+        exp_alerts: []
       - eval_time: 1m
         alertname: GuestVCPUQueueHighCritical
         exp_alerts: []
 
-      # at 2m: queue = 25 – 2 = 23  -> alert fires
+      # at 2m: queue = 25 – 2 = 23  -> both Warning and Critical fire
+      - eval_time: 2m
+        alertname: GuestVCPUQueueHighWarning
+        exp_alerts:
+          - exp_annotations:
+              description: "VirtualMachineInstance vm1 CPU queue length > 10"
+              summary: "Guest vCPU Queue within collection cycle > 10"
+              runbook_url: "https://kubevirt.io/monitoring/runbooks/GuestVCPUQueueHighWarning"
+            exp_labels:
+              severity: "warning"
+              operator_health_impact: "none"
+              kubernetes_operator_part_of: "kubevirt"
+              kubernetes_operator_component: "kubevirt"
+              namespace: "testns"
+              name: "vm1"
+              vm: "vm1"
       - eval_time: 2m
         alertname: GuestVCPUQueueHighCritical
         exp_alerts:
@@ -1355,9 +1947,12 @@ tests:
               kubernetes_operator_component: "kubevirt"
               namespace: "testns"
               name: "vm1"
+              vm: "vm1"
 
-
-      # at3m: queue = 5 – 2 = 3 -> alert clears
+      # at 3m: queue = 5 – 2 = 3 -> both alerts clear
+      - eval_time: 3m
+        alertname: GuestVCPUQueueHighWarning
+        exp_alerts: []
       - eval_time: 3m
         alertname: GuestVCPUQueueHighCritical
         exp_alerts: []
@@ -1399,6 +1994,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-stuck-provisioning"
+              vm: "vm-stuck-provisioning"
               namespace: "test-ns"
               status: "provisioning"
           - exp_annotations:
@@ -1411,6 +2007,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-stuck-starting-no-vmi"
+              vm: "vm-stuck-starting-no-vmi"
               namespace: "test-ns"
               status: "starting"
           - exp_annotations:
@@ -1423,6 +2020,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-unschedulable"
+              vm: "vm-unschedulable"
               namespace: "test-ns"
               status: "ErrorUnschedulable"
           - exp_annotations:
@@ -1435,6 +2033,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-pvc-missing"
+              vm: "vm-pvc-missing"
               namespace: "test-ns"
               status: "ErrorPvcNotFound"
           - exp_annotations:
@@ -1447,6 +2046,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-terminating-no-vmi"
+              vm: "vm-terminating-no-vmi"
               namespace: "test-ns"
               status: "terminating"
 
@@ -1512,6 +2112,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-stuck-starting"
+              vm: "vm-stuck-starting"
               namespace: "test-ns"
               status: "starting"
               node: "worker-node-1"
@@ -1525,6 +2126,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-image-error"
+              vm: "vm-image-error"
               namespace: "test-ns"
               status: "ErrImagePull"
               node: "worker-node-2"
@@ -1538,6 +2140,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-stuck-stopping"
+              vm: "vm-stuck-stopping"
               namespace: "test-ns"
               status: "stopping"
               node: "worker-node-3"
@@ -1551,6 +2154,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-terminating-with-vmi"
+              vm: "vm-terminating-with-vmi"
               namespace: "test-ns"
               status: "terminating"
               node: "worker-node-4"
@@ -1615,6 +2219,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-phase-overlap"
+              vm: "vm-phase-overlap"
               namespace: "test-ns"
               status: "starting"
               node: "worker-node-7"
@@ -1628,6 +2233,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-stuck-scheduled"
+              vm: "vm-stuck-scheduled"
               namespace: "test-ns"
               status: "starting"
               node: "worker-node-8"
@@ -1641,6 +2247,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-sched-run-overlap"
+              vm: "vm-sched-run-overlap"
               namespace: "test-ns"
               status: "starting"
               node: "worker-node-10"
@@ -1654,6 +2261,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-error-migration"
+              vm: "vm-error-migration"
               namespace: "test-ns"
               status: "ErrImagePull"
               node: "source-node-2"
@@ -1667,6 +2275,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-migration-overlap"
+              vm: "vm-migration-overlap"
               namespace: "test-ns"
               status: "stopping"
               node: "source-node"
@@ -1697,6 +2306,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "vm-evict-migration"
+              vm: "vm-evict-migration"
               namespace: "ns-test"
               node: "node1"
 
@@ -1733,6 +2343,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "test-vm"
+              vm: "test-vm"
               namespace: "test-ns"
               disk_name: "vda"
               mount_point: "/"
@@ -1771,6 +2382,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "test-vm"
+              vm: "test-vm"
               namespace: "test-ns"
               disk_name: "vda"
               mount_point: "/"
@@ -1790,6 +2402,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "test-vm"
+              vm: "test-vm"
               namespace: "test-ns"
               disk_name: "vda"
               mount_point: "/"
@@ -1907,6 +2520,7 @@ tests:
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
               name: "win-vm"
+              vm: "win-vm"
               namespace: "test-ns"
               disk_name: "sda2"
               mount_point: "C:\\"
@@ -1995,7 +2609,7 @@ tests:
   # LowVirtAPICount - should fire when less than 75% of desired virt-api pods are running
   - interval: 1m
     input_series:
-      - series: 'up{namespace="ci", pod="virt-api-1"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Running"}'
         values: '1+0x61'
       - series: 'kube_deployment_spec_replicas{deployment="virt-api", namespace="ci"}'
         values: '4+0x61'
@@ -2017,15 +2631,16 @@ tests:
               operator_health_impact: "warning"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
   # LowVirtAPICount - should not fire when 75% or more of desired virt-api pods are running
   - interval: 1m
     input_series:
-      - series: 'up{namespace="ci", pod="virt-api-1"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Running"}'
         values: '1+0x61'
-      - series: 'up{namespace="ci", pod="virt-api-2"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-2", phase="Running"}'
         values: '1+0x61'
-      - series: 'up{namespace="ci", pod="virt-api-3"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-3", phase="Running"}'
         values: '1+0x61'
       - series: 'kube_deployment_spec_replicas{deployment="virt-api", namespace="ci"}'
         values: '4+0x61'
@@ -2035,10 +2650,10 @@ tests:
         alertname: LowVirtAPICount
         exp_alerts: []
 
-  # LowVirtControllersCount - should fire when less than 75% of desired virt-controller pods are up
+  # LowVirtControllersCount - should fire when less than 75% of desired virt-controller pods are running
   - interval: 1m
     input_series:
-      - series: 'up{namespace="ci", pod="virt-controller-1"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-controller-1", phase="Running"}'
         values: '1+0x11'
       - series: 'kube_deployment_spec_replicas{deployment="virt-controller", namespace="ci"}'
         values: '4+0x11'
@@ -2048,27 +2663,28 @@ tests:
       - eval_time: 9m
         alertname: LowVirtControllersCount
         exp_alerts: []
-      # should fire at 10m (1 out of 4 pods up = 25% < 75%)
+      # should fire at 10m (1 out of 4 pods running = 25% < 75%)
       - eval_time: 10m
         alertname: LowVirtControllersCount
         exp_alerts:
           - exp_annotations:
-              summary: "Less than 75% of desired virt-controller pods are ready."
+              summary: "Less than 75% of desired virt-controller pods are running."
               runbook_url: "https://kubevirt.io/monitoring/runbooks/LowVirtControllersCount"
             exp_labels:
               severity: "warning"
               operator_health_impact: "warning"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
-  # LowVirtControllersCount - should not fire when 75% or more of desired virt-controller pods are up
+  # LowVirtControllersCount - should not fire when 75% or more of desired virt-controller pods are running
   - interval: 1m
     input_series:
-      - series: 'up{namespace="ci", pod="virt-controller-1"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-controller-1", phase="Running"}'
         values: '1+0x11'
-      - series: 'up{namespace="ci", pod="virt-controller-2"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-controller-2", phase="Running"}'
         values: '1+0x11'
-      - series: 'up{namespace="ci", pod="virt-controller-3"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-controller-3", phase="Running"}'
         values: '1+0x11'
       - series: 'kube_deployment_spec_replicas{deployment="virt-controller", namespace="ci"}'
         values: '4+0x11'
@@ -2081,7 +2697,7 @@ tests:
   # LowVirtOperatorCount - should fire when less than 75% of desired virt-operator pods are running
   - interval: 1m
     input_series:
-      - series: 'up{namespace="ci", pod="virt-operator-1"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-operator-1", phase="Running"}'
         values: '1+0x61'
       - series: 'kube_deployment_spec_replicas{deployment="virt-operator", namespace="ci"}'
         values: '4+0x61'
@@ -2103,15 +2719,16 @@ tests:
               operator_health_impact: "warning"
               kubernetes_operator_part_of: "kubevirt"
               kubernetes_operator_component: "kubevirt"
+              namespace: "ci"
 
   # LowVirtOperatorCount - should not fire when 75% or more of desired virt-operator pods are running
   - interval: 1m
     input_series:
-      - series: 'up{namespace="ci", pod="virt-operator-1"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-operator-1", phase="Running"}'
         values: '1+0x61'
-      - series: 'up{namespace="ci", pod="virt-operator-2"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-operator-2", phase="Running"}'
         values: '1+0x61'
-      - series: 'up{namespace="ci", pod="virt-operator-3"}'
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-operator-3", phase="Running"}'
         values: '1+0x61'
       - series: 'kube_deployment_spec_replicas{deployment="virt-operator", namespace="ci"}'
         values: '4+0x61'
@@ -2119,6 +2736,61 @@ tests:
     alert_rule_test:
       - eval_time: 60m
         alertname: LowVirtOperatorCount
+        exp_alerts: []
+
+  # SNO: a single desired replica that is running must not fire LowVirt*Count
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Running"}'
+        values: '1+0x61'
+      - series: 'kube_deployment_spec_replicas{deployment="virt-api", namespace="ci"}'
+        values: '1+0x61'
+
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: LowVirtAPICount
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-controller-1", phase="Running"}'
+        values: '1+0x11'
+      - series: 'kube_deployment_spec_replicas{deployment="virt-controller", namespace="ci"}'
+        values: '1+0x11'
+
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LowVirtControllersCount
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-operator-1", phase="Running"}'
+        values: '1+0x61'
+      - series: 'kube_deployment_spec_replicas{deployment="virt-operator", namespace="ci"}'
+        values: '1+0x61'
+
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: LowVirtOperatorCount
+        exp_alerts: []
+
+  # SNO + extra worker: desired replicas stay 1. Extra nodes must not fire
+  # LowVirtAPICount because the expression uses spec.replicas, not node count.
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_status_phase{namespace="ci", pod="virt-api-1", phase="Running"}'
+        values: '1+0x61'
+      - series: 'kube_deployment_spec_replicas{deployment="virt-api", namespace="ci"}'
+        values: '1+0x61'
+      - series: 'kube_node_status_allocatable{resource="cpu", node="sno"}'
+        values: '8+0x61'
+      - series: 'kube_node_status_allocatable{resource="cpu", node="worker"}'
+        values: '8+0x61'
+
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: LowVirtAPICount
         exp_alerts: []
 
   # VM non-recoverable OS panic
@@ -2145,6 +2817,33 @@ tests:
               kubernetes_operator_component: "kubevirt"
               namespace: "test"
               name: "vm-01"
+              vm: "vm-01"
+
+  # Test recording rule for suspected orphaned PVCs
+  - interval: 1m
+    input_series:
+      - series: 'kube_persistentvolumeclaim_info{namespace="ns-test", persistentvolumeclaim="orphan-disk"}'
+        values: "1 1 1"
+      - series: 'kube_persistentvolumeclaim_resource_requests_storage_bytes{namespace="ns-test", persistentvolumeclaim="orphan-disk"}'
+        values: "10737418240 10737418240 10737418240"
+      - series: 'kube_persistentvolumeclaim_info{namespace="ns-test", persistentvolumeclaim="vm-disk"}'
+        values: "1 1 1"
+      - series: 'kubevirt_vm_disk_allocated_size_bytes{namespace="ns-test", persistentvolumeclaim="vm-disk", name="my-vm"}'
+        values: "5368709120 5368709120 5368709120"
+      - series: 'kube_persistentvolumeclaim_resource_requests_storage_bytes{namespace="ns-test", persistentvolumeclaim="vm-disk"}'
+        values: "5368709120 5368709120 5368709120"
+      - series: 'kube_persistentvolumeclaim_info{namespace="ns-test", persistentvolumeclaim="pod-disk"}'
+        values: "1 1 1"
+      - series: 'kube_pod_spec_volumes_persistentvolumeclaims_info{namespace="ns-test", persistentvolumeclaim="pod-disk", pod="some-pod"}'
+        values: "1 1 1"
+      - series: 'kube_persistentvolumeclaim_resource_requests_storage_bytes{namespace="ns-test", persistentvolumeclaim="pod-disk"}'
+        values: "5368709120 5368709120 5368709120"
+    promql_expr_test:
+      - expr: 'pvc:kubevirt_suspected_orphaned_storage_bytes:info'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'pvc:kubevirt_suspected_orphaned_storage_bytes:info{namespace="ns-test", persistentvolumeclaim="orphan-disk"}'
+            value: 10737418240
 
   # VMNonRecoverableOSPanic - increase path: 6 -> 13 within 24h (12h interval)
   - interval: 12h
@@ -2172,3 +2871,4 @@ tests:
               kubernetes_operator_component: "kubevirt"
               namespace: "test"
               name: "vm-02"
+              vm: "vm-02"

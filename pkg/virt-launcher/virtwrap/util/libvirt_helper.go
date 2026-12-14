@@ -147,7 +147,6 @@ func ApplySidecarHooks(vmi *v1.VirtualMachineInstance, wantedSpec *api.DomainSpe
 	if err != nil {
 		return "", err
 	}
-
 	domainSpecObj := &api.DomainSpec{}
 	if err = xml.Unmarshal([]byte(domainSpec), domainSpecObj); err != nil {
 		return "", err
@@ -174,13 +173,17 @@ func BuildDomainSpecXML(vmi *v1.VirtualMachineInstance, wantedSpec *api.DomainSp
 	}
 
 	if pluginList := plugins.GetPlugins(); len(pluginList) > 0 {
-		updatedSpec, xmlStr, err := plugins.ApplyDomainHooks(pluginList, vmi, wantedSpec,
+		updatedSpec, xmlStr, err := plugins.ApplyGuestDefinitionHooks(pluginList, vmi, wantedSpec,
 			pluginv1alpha1.InvocationContextBoot)
 		if err != nil {
 			return "", err
 		}
-		updatedSpec.DeepCopyInto(wantedSpec)
-		domainSpec = xmlStr
+		// An empty xmlStr means no guest definition hooks ran (e.g. all plugins only
+		// declared NodeHooks); keep the XML produced by the legacy sidecar hooks above.
+		if xmlStr != "" {
+			updatedSpec.DeepCopyInto(wantedSpec)
+			domainSpec = xmlStr
+		}
 	}
 
 	return domainSpec, nil

@@ -159,14 +159,13 @@ func newHandlerClusterRole() *rbacv1.ClusterRole {
 			},
 			{
 				APIGroups: []string{
-					"backup.kubevirt.io",
+					plugin.GroupName,
 				},
 				Resources: []string{
-					"virtualmachinebackuptrackers",
-					"virtualmachinebackuptrackers/status",
+					"plugins",
 				},
 				Verbs: []string{
-					"list", "watch", "patch",
+					"get", "list", "watch",
 				},
 			},
 			{

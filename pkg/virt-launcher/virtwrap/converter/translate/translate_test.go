@@ -31,7 +31,6 @@ import (
 )
 
 var _ = Describe("Domain translation", func() {
-
 	Context("ToLibvirtDomain", func() {
 		It("should convert a minimal DomainSpec", func() {
 			spec := api.NewMinimalDomainSpec("test-vm")
@@ -482,6 +481,7 @@ func normalizeForComparison(spec *api.DomainSpec) {
 
 	// KubeVirt-only fields not present in libvirt XML are lost in round-trip
 	for i := range spec.Devices.Disks {
+		spec.Devices.Disks[i].XMLName.Local = ""
 		spec.Devices.Disks[i].FilesystemOverhead = nil
 		spec.Devices.Disks[i].Capacity = nil
 	}

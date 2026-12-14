@@ -20,9 +20,11 @@
 package storage
 
 import (
+	"encoding/xml"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -32,10 +34,12 @@ import (
 	"libvirt.org/go/libvirt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
-	backupv1 "kubevirt.io/api/backup/v1alpha1"
+	backupv1 "kubevirt.io/api/backup/v1beta1"
 	v1 "kubevirt.io/api/core/v1"
 
+	"kubevirt.io/kubevirt/pkg/libvmi"
 	"kubevirt.io/kubevirt/pkg/pointer"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/metadata"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
@@ -61,7 +65,7 @@ var _ = Describe("Backup", func() {
 		mockConn = cli.NewMockConnection(ctrl)
 		mockDomain = cli.NewMockVirDomain(ctrl)
 		metadataCache = metadata.NewCache()
-		manager = NewStorageManager(mockConn, metadataCache, nil)
+		manager = NewStorageManager(mockConn, metadataCache)
 
 		vmi = &v1.VirtualMachineInstance{
 			ObjectMeta: metav1.ObjectMeta{
@@ -187,37 +191,138 @@ var _ = Describe("Backup", func() {
 			Expect(newMetadata.Mode).To(Equal(string(backupv1.PushMode)))
 		})
 
-		It("incremental backup should store checkpoint name in metadata", func() {
-			backupOptions.Incremental = pointer.P("previous-checkpoint")
+		Context("incremental backup", func() {
+			const baseCheckpoint = "previous-checkpoint"
 
-			domainXML := `<domain type='kvm'>
+			var redefinedDisks [][]string
+
+			twoDiskDomainXML := `<domain type='kvm'>
 				<devices>
 					<disk type='file' device='disk'>
-						<driver name='qemu' type='qcow2'/>
-						<source file='/path/to/disk.qcow2'/>
+						<source file='/path/to/vda.qcow2'>
+							<dataStore>
+								<source file='/path/to/vda-backing.img'/>
+							</dataStore>
+						</source>
 						<target dev='vda' bus='virtio'/>
-						<alias name='ua-disk0'/>
+						<alias name='ua-rootdisk'/>
+					</disk>
+					<disk type='file' device='disk'>
+						<source file='/path/to/vdb.qcow2'>
+							<dataStore>
+								<source file='/path/to/vdb-backing.img'/>
+							</dataStore>
+						</source>
+						<target dev='vdb' bus='virtio'/>
+						<alias name='ua-datadisk'/>
 					</disk>
 				</devices>
 			</domain>`
 
-			mockConn.EXPECT().LookupDomainByName(gomock.Any()).Return(mockDomain, nil)
-			mockDomain.EXPECT().GetXMLDesc(gomock.Any()).Return(domainXML, nil)
-			mockDomain.EXPECT().BackupBegin(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			mockDomain.EXPECT().Free().Return(nil)
+			expectBaseRedefinition := func(withoutBitmap ...string) {
+				mockDomain.EXPECT().CreateCheckpointXML(gomock.Any(), libvirt.DOMAIN_CHECKPOINT_CREATE_REDEFINE|libvirt.DOMAIN_CHECKPOINT_CREATE_REDEFINE_VALIDATE).
+					DoAndReturn(func(checkpointXML string, _ libvirt.DomainCheckpointCreateFlags) (*libvirt.DomainCheckpoint, error) {
+						def := &api.DomainCheckpoint{}
+						Expect(xml.Unmarshal([]byte(checkpointXML), def)).To(Succeed())
+						Expect(def.Name).To(Equal(baseCheckpoint))
+						Expect(def.CreationTime).To(HaveValue(Equal(uint64(backupOptions.IncrementalCreationTime.Unix()))))
+						var disks []string
+						for _, d := range def.CheckpointDisks.Disks {
+							disks = append(disks, d.Name)
+						}
+						redefinedDisks = append(redefinedDisks, disks)
+						for _, d := range disks {
+							if slices.Contains(withoutBitmap, d) {
+								return nil, libvirt.Error{Code: libvirt.ERR_CHECKPOINT_INCONSISTENT}
+							}
+						}
+						return nil, nil
+					}).AnyTimes()
+			}
 
-			err := manager.BackupVirtualMachine(vmi, backupOptions)
-			Expect(err).ToNot(HaveOccurred())
+			captureBackupXML := func() *api.DomainBackup {
+				domainBackup := &api.DomainBackup{}
+				mockDomain.EXPECT().BackupBegin(gomock.Any(), gomock.Any(), gomock.Any()).
+					DoAndReturn(func(backupXML, _ string, _ libvirt.DomainBackupBeginFlags) error {
+						return xml.Unmarshal([]byte(backupXML), domainBackup)
+					})
+				return domainBackup
+			}
 
-			backupMetadata, exists := metadataCache.Backup.Load()
-			Expect(exists).To(BeTrue())
-			Expect(backupMetadata.CheckpointName).ToNot(BeEmpty())
-			Expect(backupMetadata.CheckpointName).To(ContainSubstring("test-backup"))
-			Expect(backupMetadata.Mode).To(Equal(string(backupv1.PushMode)))
+			BeforeEach(func() {
+				vmi.Spec = libvmi.New(
+					libvmi.WithPersistentVolumeClaim("rootdisk", "root-pvc"),
+					libvmi.WithPersistentVolumeClaim("datadisk", "data-pvc"),
+				).Spec
+				backupOptions.Incremental = pointer.P(baseCheckpoint)
+				backupOptions.IncrementalCreationTime = pointer.P(metav1.NewTime(time.Now().Add(-time.Hour)))
+				redefinedDisks = nil
+				mockConn.EXPECT().LookupDomainByName(gomock.Any()).Return(mockDomain, nil)
+				mockDomain.EXPECT().GetXMLDesc(gomock.Any()).Return(twoDiskDomainXML, nil)
+				mockDomain.EXPECT().Free().Return(nil)
+			})
+
+			It("should redefine the base checkpoint and back up every disk against it", func() {
+				expectBaseRedefinition()
+				domainBackup := captureBackupXML()
+
+				Expect(manager.BackupVirtualMachine(vmi, backupOptions)).To(Succeed())
+
+				Expect(redefinedDisks).To(HaveExactElements([]string{"vda"}, []string{"vdb"}, []string{"vda", "vdb"}))
+				Expect(domainBackup.Incremental).To(HaveValue(Equal(baseCheckpoint)))
+				Expect(domainBackup.BackupDisks.Disks).To(HaveEach(HaveField("BackupMode", BeEmpty())))
+
+				backupMetadata, exists := metadataCache.Backup.Load()
+				Expect(exists).To(BeTrue())
+				Expect(backupMetadata.CheckpointName).To(ContainSubstring(backupName))
+				Expect(backupMetadata.Volumes).To(MatchJSON(`[
+					{"volumeName":"rootdisk","type":"Incremental"},
+					{"volumeName":"datadisk","type":"Incremental"}
+				]`))
+			})
+
+			It("should back up in full only the disks that lost the base bitmap", func() {
+				expectBaseRedefinition("vdb")
+				domainBackup := captureBackupXML()
+
+				Expect(manager.BackupVirtualMachine(vmi, backupOptions)).To(Succeed())
+
+				Expect(redefinedDisks).To(HaveExactElements([]string{"vda"}, []string{"vdb"}, []string{"vda"}))
+				Expect(domainBackup.Incremental).To(HaveValue(Equal(baseCheckpoint)))
+				Expect(domainBackup.BackupDisks.Disks).To(HaveExactElements(
+					HaveField("BackupMode", BeEmpty()),
+					HaveField("BackupMode", Equal("full")),
+				))
+
+				backupMetadata, _ := metadataCache.Backup.Load()
+				Expect(backupMetadata.Volumes).To(MatchJSON(`[
+					{"volumeName":"rootdisk","type":"Incremental"},
+					{"volumeName":"datadisk","type":"Full"}
+				]`))
+			})
+
+			It("should take a full backup when no disk kept the base bitmap", func() {
+				expectBaseRedefinition("vda", "vdb")
+				domainBackup := captureBackupXML()
+
+				Expect(manager.BackupVirtualMachine(vmi, backupOptions)).To(Succeed())
+
+				Expect(domainBackup.Incremental).To(BeNil())
+				Expect(domainBackup.BackupDisks.Disks).To(HaveEach(HaveField("BackupMode", Equal("full"))))
+			})
+
+			It("should fail without starting a backup when the base cannot be redefined", func() {
+				mockDomain.EXPECT().CreateCheckpointXML(gomock.Any(), gomock.Any()).
+					Return(nil, libvirt.Error{Code: libvirt.ERR_OPERATION_INVALID, Message: "domain is not running"})
+
+				Expect(manager.BackupVirtualMachine(vmi, backupOptions)).To(MatchError(ContainSubstring("domain is not running")))
+			})
 		})
 
 		It("should successfully initiate a pull mode backup", func() {
 			backupOptions.Mode = backupv1.PullMode
+			DeferCleanup(func(f func(*v1.VirtualMachineInstance) (string, error)) { preparePullBackupSocket = f }, preparePullBackupSocket)
+			preparePullBackupSocket = func(*v1.VirtualMachineInstance) (string, error) { return "/backup-nbd-sock", nil }
 			domainXML := `<domain><devices><disk type='file'><source file='/tmp/foo'/><target dev='vda'/><alias name='disk0'/></disk></devices></domain>`
 
 			mockConn.EXPECT().LookupDomainByName(gomock.Any()).Return(mockDomain, nil)
@@ -240,6 +345,7 @@ var _ = Describe("Backup", func() {
 
 		BeforeEach(func() {
 			backupOptions.SkipQuiesce = false
+			vmi.Spec = libvmi.New(libvmi.WithPersistentVolumeClaim("disk0", "disk0-pvc")).Spec
 			domainXML = `<domain type='kvm'>
 				<devices>
 					<disk type='file' device='disk'>
@@ -281,7 +387,6 @@ var _ = Describe("Backup", func() {
 				Expect(backupMetadata.CheckpointName).To(ContainSubstring("test-backup"))
 				Expect(backupMetadata.Volumes).ToNot(BeEmpty())
 				Expect(backupMetadata.Volumes).To(ContainSubstring("disk0"))
-				Expect(backupMetadata.Volumes).To(ContainSubstring("vda"))
 			})
 		})
 
@@ -373,7 +478,40 @@ var _ = Describe("Backup", func() {
 		})
 	})
 
+	Describe("trackedDisks", func() {
+		trackedDisk := func(device, alias string) api.Disk {
+			return api.Disk{
+				Target: api.DiskTarget{Device: device},
+				Source: api.DiskSource{DataStore: &api.DataStore{}},
+				Alias:  api.NewUserDefinedAlias(alias),
+			}
+		}
+
+		It("should track only disks with an attached overlay whose volume is CBT-eligible", func() {
+			vmi.Spec = libvmi.New(
+				libvmi.WithPersistentVolumeClaim("rootdisk", "root-pvc"),
+				libvmi.WithPersistentVolumeClaim("pending", "pending-pvc"),
+				libvmi.WithCDRom("cdrom", v1.DiskBusSATA, "iso-pvc"),
+				libvmi.WithContainerDisk("containerdisk", "image"),
+			).Spec
+			pending := trackedDisk("vdb", "pending")
+			pending.Source.DataStore = nil
+
+			disks := []api.Disk{
+				trackedDisk("vda", "rootdisk"),
+				pending,
+				trackedDisk("sda", "cdrom"),
+				trackedDisk("vdc", "containerdisk"),
+				trackedDisk("vdd", "unknown"),
+			}
+
+			Expect(trackedDisks(vmi, disks)).To(Equal(sets.New("vda")))
+		})
+	})
+
 	Describe("generateDomainBackup", func() {
+		const nbdSocketPath = "/var/run/kubevirt-private/libvirt/qemu/cbt-nbd/backup-nbd-sock"
+
 		It("should generate backup XML for disks with DataStore", func() {
 			disks := []api.Disk{
 				{
@@ -387,7 +525,7 @@ var _ = Describe("Backup", func() {
 				},
 			}
 
-			domainBackup, domainCheckpoint, volumesInfo := generateDomainBackup(disks, backupOptions, tempDir)
+			domainBackup, domainCheckpoint, volumesInfo := generateDomainBackup(disks, backupOptions, tempDir, nbdSocketPath, sets.New("vda"), nil)
 
 			Expect(domainBackup).ToNot(BeNil())
 			Expect(domainBackup.Mode).To(Equal(string(backupv1.PushMode)))
@@ -407,7 +545,6 @@ var _ = Describe("Backup", func() {
 			Expect(domainCheckpoint.CheckpointDisks.Disks[0].Checkpoint).To(Equal("bitmap"))
 			Expect(volumesInfo).To(HaveLen(1))
 			Expect(volumesInfo[0].VolumeName).To(Equal("disk0"))
-			Expect(volumesInfo[0].DiskTarget).To(Equal("vda"))
 		})
 
 		It("should populate exportbitmap and exportname for disks with a DataStore for pull mode backup", func() {
@@ -423,11 +560,15 @@ var _ = Describe("Backup", func() {
 					Alias: api.NewUserDefinedAlias("disk0"),
 				},
 			}
-			domainBackup, domainCheckpoint, _ := generateDomainBackup(disks, backupOptions, tempDir)
+			domainBackup, domainCheckpoint, _ := generateDomainBackup(disks, backupOptions, tempDir, nbdSocketPath, sets.New("vda"), nil)
 
 			Expect(domainCheckpoint).ToNot(BeNil())
 			Expect(domainBackup).ToNot(BeNil())
 			Expect(domainBackup.Mode).To(Equal(string(backupv1.PullMode)))
+			Expect(domainBackup.Server).To(Equal(&api.DomainBackupServer{
+				Transport: api.BackupUnixTransport,
+				Socket:    nbdSocketPath,
+			}))
 			Expect(domainBackup.Incremental).To(BeNil())
 			Expect(domainBackup.BackupDisks).ToNot(BeNil())
 			Expect(domainBackup.BackupDisks.Disks).To(HaveLen(1))
@@ -439,7 +580,7 @@ var _ = Describe("Backup", func() {
 
 		})
 
-		It("should skip disks without DataStore", func() {
+		It("should not back up untracked disks", func() {
 			disks := []api.Disk{
 				{
 					Target: api.DiskTarget{
@@ -452,7 +593,7 @@ var _ = Describe("Backup", func() {
 				},
 			}
 
-			domainBackup, domainCheckpoint, volumesInfo := generateDomainBackup(disks, backupOptions, tempDir)
+			domainBackup, domainCheckpoint, volumesInfo := generateDomainBackup(disks, backupOptions, tempDir, nbdSocketPath, sets.New[string](), nil)
 
 			Expect(domainBackup.BackupDisks.Disks).To(HaveLen(1))
 			Expect(domainBackup.BackupDisks.Disks[0].Backup).To(Equal("no"))
@@ -471,27 +612,92 @@ var _ = Describe("Backup", func() {
 				},
 			}
 
-			domainBackup, _, _ := generateDomainBackup(disks, backupOptions, tempDir)
+			domainBackup, _, volumesInfo := generateDomainBackup(disks, backupOptions, tempDir, nbdSocketPath, sets.New("vda"), nil)
 
 			Expect(domainBackup.Incremental).ToNot(BeNil())
 			Expect(*domainBackup.Incremental).To(Equal("previous-checkpoint"))
+			Expect(domainBackup.BackupDisks.Disks[0].BackupMode).To(BeEmpty())
+			Expect(volumesInfo).To(ConsistOf(
+				v1.VirtualMachineInstanceBackupVolumeInfo{VolumeName: "disk0", Type: string(backupv1.Incremental)},
+			))
 		})
 
-		It("should not set incremental field when Incremental is empty string", func() {
-			backupOptions.Incremental = pointer.P("")
+		It("should mark only the disks that lost their bitmap", func() {
+			backupOptions.Incremental = pointer.P("previous-checkpoint")
 
 			disks := []api.Disk{
 				{
 					Target: api.DiskTarget{Device: "vda"},
 					Source: api.DiskSource{DataStore: &api.DataStore{}},
-					Alias:  api.NewUserDefinedAlias("disk0"),
+					Alias:  api.NewUserDefinedAlias("rootdisk"),
+				},
+				{
+					Target: api.DiskTarget{Device: "vdb"},
+					Source: api.DiskSource{DataStore: &api.DataStore{}},
+					Alias:  api.NewUserDefinedAlias("datadisk"),
 				},
 			}
 
-			domainBackup, _, _ := generateDomainBackup(disks, backupOptions, tempDir)
+			domainBackup, _, volumesInfo := generateDomainBackup(disks, backupOptions, tempDir, nbdSocketPath, sets.New("vda", "vdb"), sets.New("vdb"))
+
+			Expect(domainBackup.Incremental).ToNot(BeNil())
+			Expect(*domainBackup.Incremental).To(Equal("previous-checkpoint"))
+			Expect(domainBackup.BackupDisks.Disks[0].BackupMode).To(BeEmpty())
+			Expect(domainBackup.BackupDisks.Disks[1].BackupMode).To(Equal("full"))
+
+			Expect(volumesInfo).To(ConsistOf(
+				v1.VirtualMachineInstanceBackupVolumeInfo{VolumeName: "rootdisk", Type: string(backupv1.Incremental)},
+				v1.VirtualMachineInstanceBackupVolumeInfo{VolumeName: "datadisk", Type: string(backupv1.Full)},
+			))
+		})
+
+		It("should omit the incremental base when no disk kept its bitmap", func() {
+			backupOptions.Incremental = pointer.P("previous-checkpoint")
+
+			disks := []api.Disk{
+				{
+					Target: api.DiskTarget{Device: "vda"},
+					Source: api.DiskSource{DataStore: &api.DataStore{}},
+					Alias:  api.NewUserDefinedAlias("rootdisk"),
+				},
+			}
+
+			domainBackup, _, volumesInfo := generateDomainBackup(disks, backupOptions, tempDir, nbdSocketPath, sets.New("vda"), sets.New("vda"))
 
 			Expect(domainBackup.Incremental).To(BeNil())
+			Expect(domainBackup.BackupDisks.Disks[0].BackupMode).To(Equal("full"))
+			Expect(volumesInfo).To(ConsistOf(
+				v1.VirtualMachineInstanceBackupVolumeInfo{VolumeName: "rootdisk", Type: string(backupv1.Full)},
+			))
 		})
+
+		It("should report every volume as full for a non-incremental backup", func() {
+			disks := []api.Disk{
+				{
+					Target: api.DiskTarget{Device: "vda"},
+					Source: api.DiskSource{DataStore: &api.DataStore{}},
+					Alias:  api.NewUserDefinedAlias("rootdisk"),
+				},
+			}
+
+			domainBackup, _, volumesInfo := generateDomainBackup(disks, backupOptions, tempDir, nbdSocketPath, sets.New("vda"), nil)
+
+			Expect(domainBackup.Incremental).To(BeNil())
+			Expect(domainBackup.BackupDisks.Disks[0].BackupMode).To(BeEmpty())
+			Expect(volumesInfo).To(ConsistOf(
+				v1.VirtualMachineInstanceBackupVolumeInfo{VolumeName: "rootdisk", Type: string(backupv1.Full)},
+			))
+		})
+
+		DescribeTable("should decide whether a backup is incremental from its base checkpoint",
+			func(checkpoint *string, expected bool) {
+				backupOptions.Incremental = checkpoint
+				Expect(isIncrementalBackup(backupOptions)).To(Equal(expected))
+			},
+			Entry("no base checkpoint", nil, false),
+			Entry("base checkpoint with no name", pointer.P(""), false),
+			Entry("base checkpoint named", pointer.P("previous-checkpoint"), true),
+		)
 
 		It("should return volumes info for multiple disks with DataStore", func() {
 			disks := []api.Disk{
@@ -514,13 +720,11 @@ var _ = Describe("Backup", func() {
 				},
 			}
 
-			_, _, volumesInfo := generateDomainBackup(disks, backupOptions, tempDir)
+			_, _, volumesInfo := generateDomainBackup(disks, backupOptions, tempDir, nbdSocketPath, sets.New("vda", "vdb"), nil)
 
 			Expect(volumesInfo).To(HaveLen(2))
 			Expect(volumesInfo[0].VolumeName).To(Equal("rootdisk"))
-			Expect(volumesInfo[0].DiskTarget).To(Equal("vda"))
 			Expect(volumesInfo[1].VolumeName).To(Equal("datadisk"))
-			Expect(volumesInfo[1].DiskTarget).To(Equal("vdb"))
 		})
 	})
 
@@ -920,147 +1124,4 @@ var _ = Describe("Backup", func() {
 			})
 		})
 	})
-
-	Describe("findDisksWithCheckpointBitmap", func() {
-		const checkpointName = "checkpoint-1"
-
-		It("should find disks with checkpoint bitmap and ignore disks without DataStore", func() {
-			domainXML := `<domain>
-				<devices>
-					<disk type="file" device="disk">
-						<source file="/var/run/kubevirt-private/vmi-disks/disk1/disk.qcow2">
-							<dataStore>
-								<source file="/var/lib/kubevirt/disks/disk1-backing.qcow2"/>
-							</dataStore>
-						</source>
-						<target dev="vda"/>
-					</disk>
-					<disk type="file" device="cdrom">
-						<source file="/var/run/kubevirt-private/cdrom/cd.iso"/>
-						<target dev="sda"/>
-					</disk>
-				</devices>
-			</domain>`
-
-			mockDomain.EXPECT().GetXMLDesc(gomock.Any()).Return(domainXML, nil)
-			queryBitmaps = mockQueryBitmaps(map[string]string{
-				"/var/run/kubevirt-private/vmi-disks/disk1/disk.qcow2": checkpointName,
-			})
-
-			result, disksWithoutBitmap, err := findDisksWithCheckpointBitmap(mockDomain, checkpointName)
-
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result.Disks).To(HaveLen(1))
-			Expect(result.Disks[0].Name).To(Equal("vda"))
-			Expect(result.Disks[0].Checkpoint).To(Equal("bitmap"))
-			Expect(disksWithoutBitmap).To(BeEmpty())
-		})
-
-		It("should return disk in disksWithoutBitmap when bitmap is not found", func() {
-			domainXML := `<domain>
-				<devices>
-					<disk type="file" device="disk">
-						<source file="/var/run/kubevirt-private/vmi-disks/disk1/disk.qcow2">
-							<dataStore>
-								<source file="/var/lib/kubevirt/disks/disk1-backing.qcow2"/>
-							</dataStore>
-						</source>
-						<target dev="vda"/>
-					</disk>
-				</devices>
-			</domain>`
-
-			mockDomain.EXPECT().GetXMLDesc(gomock.Any()).Return(domainXML, nil)
-			queryBitmaps = mockQueryBitmaps(map[string]string{
-				"/var/run/kubevirt-private/vmi-disks/disk1/disk.qcow2": "other-checkpoint",
-			})
-
-			result, disksWithoutBitmap, err := findDisksWithCheckpointBitmap(mockDomain, checkpointName)
-
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result.Disks).To(BeEmpty())
-			Expect(disksWithoutBitmap).To(HaveLen(1))
-			Expect(disksWithoutBitmap[0]).To(Equal("vda"))
-		})
-
-		It("should treat inconsistent bitmap as absent", func() {
-			domainXML := `<domain>
-				<devices>
-					<disk type="file" device="disk">
-						<source file="/var/run/kubevirt-private/vmi-disks/disk1/disk.qcow2">
-							<dataStore>
-								<source file="/var/lib/kubevirt/disks/disk1-backing.qcow2"/>
-							</dataStore>
-						</source>
-						<target dev="vda"/>
-					</disk>
-				</devices>
-			</domain>`
-
-			mockDomain.EXPECT().GetXMLDesc(gomock.Any()).Return(domainXML, nil)
-			queryBitmaps = func(dom cli.VirDomain) (map[string][]qmpBitmapInfo, error) {
-				return map[string][]qmpBitmapInfo{
-					"/var/run/kubevirt-private/vmi-disks/disk1/disk.qcow2": {
-						{Name: checkpointName, Inconsistent: true},
-					},
-				}, nil
-			}
-
-			result, disksWithoutBitmap, err := findDisksWithCheckpointBitmap(mockDomain, checkpointName)
-
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result.Disks).To(BeEmpty())
-			Expect(disksWithoutBitmap).To(HaveLen(1))
-			Expect(disksWithoutBitmap[0]).To(Equal("vda"))
-		})
-
-		It("should find multiple disks with checkpoint bitmap", func() {
-			domainXML := `<domain>
-				<devices>
-					<disk type="file" device="disk">
-						<source file="/var/run/kubevirt-private/vmi-disks/disk1/disk.qcow2">
-							<dataStore>
-								<source file="/var/lib/kubevirt/disks/disk1-backing.qcow2"/>
-							</dataStore>
-						</source>
-						<target dev="vda"/>
-					</disk>
-					<disk type="file" device="disk">
-						<source file="/var/run/kubevirt-private/vmi-disks/disk2/disk.qcow2">
-							<dataStore>
-								<source file="/var/lib/kubevirt/disks/disk2-backing.qcow2"/>
-							</dataStore>
-						</source>
-						<target dev="vdb"/>
-					</disk>
-				</devices>
-			</domain>`
-
-			mockDomain.EXPECT().GetXMLDesc(gomock.Any()).Return(domainXML, nil)
-			queryBitmaps = mockQueryBitmaps(map[string]string{
-				"/var/run/kubevirt-private/vmi-disks/disk1/disk.qcow2": checkpointName,
-				"/var/run/kubevirt-private/vmi-disks/disk2/disk.qcow2": checkpointName,
-			})
-
-			result, disksWithoutBitmap, err := findDisksWithCheckpointBitmap(mockDomain, checkpointName)
-
-			Expect(err).ToNot(HaveOccurred())
-			Expect(result.Disks).To(HaveLen(2))
-			Expect(result.Disks[0].Name).To(Equal("vda"))
-			Expect(result.Disks[1].Name).To(Equal("vdb"))
-			Expect(disksWithoutBitmap).To(BeEmpty())
-		})
-	})
 })
-
-func mockQueryBitmaps(fileToBitmap map[string]string) func(dom cli.VirDomain) (map[string][]qmpBitmapInfo, error) {
-	return func(dom cli.VirDomain) (map[string][]qmpBitmapInfo, error) {
-		result := make(map[string][]qmpBitmapInfo)
-		for file, bitmapName := range fileToBitmap {
-			if bitmapName != "" {
-				result[file] = []qmpBitmapInfo{{Name: bitmapName}}
-			}
-		}
-		return result, nil
-	}
-}

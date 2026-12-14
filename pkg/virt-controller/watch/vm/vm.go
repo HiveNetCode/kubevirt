@@ -29,12 +29,13 @@ import (
 	"math/rand"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"kubevirt.io/kubevirt/pkg/instancetype/revision"
-	"kubevirt.io/kubevirt/pkg/libvmi"
 	"kubevirt.io/kubevirt/pkg/liveupdate/memory"
 	"kubevirt.io/kubevirt/pkg/pointer"
+	"kubevirt.io/kubevirt/pkg/render"
 
 	netadmitter "kubevirt.io/kubevirt/pkg/network/admitter"
 	netvmispec "kubevirt.io/kubevirt/pkg/network/vmispec"
@@ -70,10 +71,11 @@ import (
 	"kubevirt.io/kubevirt/pkg/storage/cbt"
 	storagehotplug "kubevirt.io/kubevirt/pkg/storage/hotplug"
 	"kubevirt.io/kubevirt/pkg/storage/memorydump"
+	"kubevirt.io/kubevirt/pkg/storage/snapshotoverlay"
 	storagetypes "kubevirt.io/kubevirt/pkg/storage/types"
 	storageutils "kubevirt.io/kubevirt/pkg/storage/utils"
 	"kubevirt.io/kubevirt/pkg/storage/velero"
-	"kubevirt.io/kubevirt/pkg/util"
+	storagevmispec "kubevirt.io/kubevirt/pkg/storage/vmispec"
 	"kubevirt.io/kubevirt/pkg/util/hardware"
 	"kubevirt.io/kubevirt/pkg/util/migrations"
 	traceUtils "kubevirt.io/kubevirt/pkg/util/trace"
@@ -127,11 +129,13 @@ const (
 	volumesUpdateErrorReason           = "VolumesUpdateError"
 	tolerationsChangeErrorReason       = "TolerationsChangeError"
 	annotationsLabelsChangeErrorReason = "AnnotationsLabelsChangeError"
+	startHeldReason                    = "StartHeld"
 )
 
 const defaultMaxCrashLoopBackoffDelaySeconds = 300
 
-func NewController(vmiInformer cache.SharedIndexInformer,
+func NewController(queue workqueue.TypedRateLimitingInterface[string],
+	vmiInformer cache.SharedIndexInformer,
 	vmInformer cache.SharedIndexInformer,
 	dataVolumeInformer cache.SharedIndexInformer,
 	dataSourceInformer cache.SharedIndexInformer,
@@ -143,23 +147,19 @@ func NewController(vmiInformer cache.SharedIndexInformer,
 	clientset kubecli.KubevirtClient,
 	clusterConfig *virtconfig.ClusterConfig,
 	netSynchronizer synchronizer,
-	firmwareSynchronizer synchronizer,
 	instancetypeController instancetypeHandler,
 	additionalLauncherAnnotationsSync []string,
 	additionalLauncherLabelsSync []string,
 ) (*Controller, error) {
 
 	c := &Controller{
-		Queue: workqueue.NewTypedRateLimitingQueueWithConfig[string](
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "virt-controller-vm"},
-		),
+		Queue:                  queue,
 		vmiIndexer:             vmiInformer.GetIndexer(),
 		vmIndexer:              vmInformer.GetIndexer(),
 		dataVolumeStore:        dataVolumeInformer.GetStore(),
 		dataSourceStore:        dataSourceInformer.GetStore(),
 		namespaceStore:         namespaceInformer.GetStore(),
-		pvcStore:               pvcInformer.GetStore(),
+		pvcStore:               pvcInformer.GetIndexer(),
 		crIndexer:              crInformer.GetIndexer(),
 		instancetypeController: instancetypeController,
 		recorder:               recorder,
@@ -172,7 +172,6 @@ func NewController(vmiInformer cache.SharedIndexInformer,
 		},
 		clusterConfig:                     clusterConfig,
 		netSynchronizer:                   netSynchronizer,
-		firmwareSynchronizer:              firmwareSynchronizer,
 		additionalLauncherAnnotationsSync: additionalLauncherAnnotationsSync,
 		additionalLauncherLabelsSync:      additionalLauncherLabelsSync,
 	}
@@ -288,7 +287,7 @@ type Controller struct {
 	dataVolumeStore        cache.Store
 	dataSourceStore        cache.Store
 	namespaceStore         cache.Store
-	pvcStore               cache.Store
+	pvcStore               cache.Indexer
 	crIndexer              cache.Indexer
 	instancetypeController instancetypeHandler
 	recorder               record.EventRecorder
@@ -298,8 +297,7 @@ type Controller struct {
 	clusterConfig          *virtconfig.ClusterConfig
 	hasSynced              func() bool
 
-	netSynchronizer      synchronizer
-	firmwareSynchronizer synchronizer
+	netSynchronizer synchronizer
 
 	additionalLauncherAnnotationsSync []string
 	additionalLauncherLabelsSync      []string
@@ -307,6 +305,11 @@ type Controller struct {
 
 func (c *Controller) Run(threadiness int, stopCh <-chan struct{}) {
 	defer controller.HandlePanic()
+	var workers sync.WaitGroup
+	// Queue shutdown unblocks Get but does not wait for reconciliations to finish.
+	// Join the workers before returning so callers can safely release shared
+	// resources, including the API server in integration tests.
+	defer workers.Wait()
 	defer c.Queue.ShutDown()
 	log.Log.Info("Starting VirtualMachine controller.")
 
@@ -315,7 +318,7 @@ func (c *Controller) Run(threadiness int, stopCh <-chan struct{}) {
 
 	// Start the actual work
 	for i := 0; i < threadiness; i++ {
-		go wait.Until(c.runWorker, time.Second, stopCh)
+		workers.Go(func() { wait.Until(c.runWorker, time.Second, stopCh) })
 	}
 
 	<-stopCh
@@ -996,7 +999,7 @@ func (c *Controller) syncRunStrategy(vm *virtv1.VirtualMachine, vmi *virtv1.Virt
 		// asks to stop a VMI, a new one must be immediately re-started.
 		if vmi != nil {
 			var forceRestart bool
-			if forceRestart = hasStopRequestForVMI(vm, vmi); forceRestart {
+			if forceRestart = controller.HasStopRequestForVMI(vm, vmi); forceRestart {
 				log.Log.Object(vm).Infof("processing forced restart request for VMI with phase %s and VM runStrategy: %s", vmi.Status.Phase, runStrategy)
 			}
 			if forceRestart || vmi.IsFinal() {
@@ -1055,7 +1058,7 @@ func (c *Controller) syncRunStrategy(vm *virtv1.VirtualMachine, vmi *virtv1.Virt
 		// For this RunStrategy, a VMI should only be restarted if it failed.
 		// If a VMI enters the Succeeded phase, it should not be restarted.
 		if vmi != nil {
-			forceStop := hasStopRequestForVMI(vm, vmi)
+			forceStop := controller.HasStopRequestForVMI(vm, vmi)
 			if forceStop {
 				log.Log.Object(vm).Infof("processing stop request for VMI with phase %s and VM runStrategy: %s", vmi.Status.Phase, runStrategy)
 			}
@@ -1081,7 +1084,7 @@ func (c *Controller) syncRunStrategy(vm *virtv1.VirtualMachine, vmi *virtv1.Virt
 			return vm, nil
 		}
 
-		if !shouldStartRerunOnFailure(vm, runStrategy) {
+		if !controller.ShouldStartRerunOnFailure(vm, runStrategy) {
 			return vm, nil
 		}
 
@@ -1104,7 +1107,7 @@ func (c *Controller) syncRunStrategy(vm *virtv1.VirtualMachine, vmi *virtv1.Virt
 		if vmi != nil {
 			log.Log.Object(vm).V(4).Info("VMI exists")
 
-			if forceStop := hasStopRequestForVMI(vm, vmi); forceStop {
+			if forceStop := controller.HasStopRequestForVMI(vm, vmi); forceStop {
 				log.Log.Object(vm).Infof("%s with VMI in phase %s due to stop request and VM runStrategy: %s", vmi.Status.Phase, stoppingVmMsg, runStrategy)
 				vm, err = c.stopVMI(vm, vmi)
 				if err != nil {
@@ -1115,7 +1118,7 @@ func (c *Controller) syncRunStrategy(vm *virtv1.VirtualMachine, vmi *virtv1.Virt
 				return vm, nil
 			}
 		} else {
-			if hasStartRequest(vm) {
+			if controller.HasStartRequest(vm) {
 				log.Log.Object(vm).Infof("%s due to start request and runStrategy: %s", startingVmMsg, runStrategy)
 
 				vm, err = c.startVMI(vm)
@@ -1130,7 +1133,7 @@ func (c *Controller) syncRunStrategy(vm *virtv1.VirtualMachine, vmi *virtv1.Virt
 		// For this runStrategy, no VMI should be running under any circumstances.
 		// Set RunStrategyAlways/running = true if VM has StartRequest(start paused case).
 		if vmi == nil {
-			if hasStartRequest(vm) {
+			if controller.HasStartRequest(vm) {
 				vmCopy := vm.DeepCopy()
 				runStrategy := virtv1.RunStrategyAlways
 				running := true
@@ -1230,44 +1233,6 @@ func (c *Controller) isVMIStopExpected(vm *virtv1.VirtualMachine) bool {
 // It returns true when there is an explicit StartRequest
 // or when the RunStrategy has just been switched to RerunOnFailure from
 // a different strategy (detected via vm.Status.RunStrategy)
-func shouldStartRerunOnFailure(vm *virtv1.VirtualMachine, runStrategy virtv1.VirtualMachineRunStrategy) bool {
-	return hasStartRequest(vm) || vm.Status.RunStrategy != runStrategy
-}
-
-// isSetToStart determines whether a VM is configured to be started (running).
-func isSetToStart(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) bool {
-	runStrategy, err := vm.RunStrategy()
-	if err != nil {
-		log.Log.Object(vm).Errorf(fetchingRunStrategyErrFmt, err)
-		return false
-	}
-
-	switch runStrategy {
-	case virtv1.RunStrategyAlways:
-		return true
-	case virtv1.RunStrategyHalted:
-		return false
-	case virtv1.RunStrategyManual:
-		if vmi != nil {
-			return !hasStopRequestForVMI(vm, vmi)
-		}
-		return hasStartRequest(vm)
-	case virtv1.RunStrategyRerunOnFailure:
-		if vmi != nil {
-			return vmi.Status.Phase != virtv1.Succeeded
-		}
-		return shouldStartRerunOnFailure(vm, runStrategy)
-	case virtv1.RunStrategyOnce:
-		if vmi == nil {
-			return true
-		}
-		return false
-	default:
-		// Shouldn't ever be here, but...
-		return false
-	}
-}
-
 func (c *Controller) cleanupRestartRequired(vm *virtv1.VirtualMachine) *virtv1.VirtualMachine {
 	vmConditionManager := controller.NewVirtualMachineConditionManager()
 	if vmConditionManager.HasCondition(vm, virtv1.VirtualMachineRestartRequired) {
@@ -1278,6 +1243,12 @@ func (c *Controller) cleanupRestartRequired(vm *virtv1.VirtualMachine) *virtv1.V
 }
 
 func (c *Controller) startVMI(vm *virtv1.VirtualMachine) (*virtv1.VirtualMachine, error) {
+	if vm.Status.BackupInProgress != nil {
+		log.Log.Object(vm).V(3).Infof("Delaying start while backup %s is in progress", *vm.Status.BackupInProgress)
+		c.recorder.Eventf(vm, k8score.EventTypeNormal, startHeldReason, "Start delayed until backup %s completes", *vm.Status.BackupInProgress)
+		return vm, nil
+	}
+
 	ready, err := c.handleDataVolumes(vm)
 	if err != nil {
 		return vm, err
@@ -1288,8 +1259,23 @@ func (c *Controller) startVMI(vm *virtv1.VirtualMachine) (*virtv1.VirtualMachine
 		return vm, nil
 	}
 
-	if controller.NewVirtualMachineConditionManager().HasConditionWithStatus(vm, virtv1.VirtualMachineManualRecoveryRequired, k8score.ConditionTrue) {
+	recovery := controller.NewVirtualMachineConditionManager().GetCondition(vm, virtv1.VirtualMachineManualRecoveryRequired)
+	blocked := recovery != nil && recovery.Status == k8score.ConditionTrue
+	if blocked && recovery.Reason != storagetypes.UncommittedOverlaysReason {
 		log.Log.Object(vm).Reason(err).Error(failedManualRecoveryRequiredCondSetErrMsg)
+		return vm, nil
+	}
+	// The condition may not be observed yet, so look for a scratch volume regardless
+	scratch, content, err := snapshotoverlay.RecoveryScratch(c.clientset, c.pvcStore, vm)
+	if errors.Is(err, snapshotoverlay.ErrNotRecoverable) {
+		c.recorder.Eventf(vm, k8score.EventTypeWarning, common.FailedCreateVirtualMachineReason, "Not starting the virtual machine: %v", err)
+		return vm, nil
+	}
+	if err != nil {
+		return vm, err
+	}
+	if blocked && scratch == nil {
+		log.Log.Object(vm).Error(failedManualRecoveryRequiredCondSetErrMsg)
 		return vm, nil
 	}
 
@@ -1315,12 +1301,19 @@ func (c *Controller) startVMI(vm *virtv1.VirtualMachine) (*virtv1.VirtualMachine
 
 	if vm.Spec.RunStrategy != nil && *vm.Spec.RunStrategy == virtv1.RunStrategyWaitAsReceiver {
 		log.Log.Infof("Setting up receiver VMI %s/%s", vmi.Namespace, vmi.Name)
+		if vmi.Annotations == nil {
+			vmi.Annotations = make(map[string]string)
+		}
 		vmi.Annotations[virtv1.CreateMigrationTarget] = "true"
 	}
 
 	// add a finalizer to ensure the VM controller has a chance to see
 	// the VMI before it is deleted
 	vmi.Finalizers = append(vmi.Finalizers, virtv1.VirtualMachineControllerFinalizer)
+
+	if err := snapshotoverlay.AnnotateRecovery(vmi, scratch, content); err != nil {
+		return vm, err
+	}
 
 	// We need to apply auto attach preferences before any new network or input devices are added.
 	if err := c.instancetypeController.ApplyAutoAttachPreferences(vm, vmi); err != nil {
@@ -1331,7 +1324,7 @@ func (c *Controller) startVMI(vm *virtv1.VirtualMachine) (*virtv1.VirtualMachine
 
 	cbt.SetChangedBlockTrackingOnVMI(vm, vmi, c.clusterConfig, c.namespaceStore)
 
-	AutoAttachInputDevice(vmi)
+	render.AutoAttachInputDevice(vmi)
 
 	err = netvmispec.SetDefaultNetworkInterface(c.clusterConfig, &vmi.Spec)
 	if err != nil {
@@ -1363,6 +1356,13 @@ func (c *Controller) startVMI(vm *virtv1.VirtualMachine) (*virtv1.VirtualMachine
 	}
 	log.Log.Object(vm).Infof("Started VM by creating the new virtual machine instance %s", vmi.Name)
 	c.recorder.Eventf(vm, k8score.EventTypeNormal, common.SuccessfulCreateVirtualMachineReason, "Started the virtual machine by creating the new virtual machine instance %v", vmi.ObjectMeta.Name)
+
+	if scratch != nil {
+		if err := snapshotoverlay.HotplugRecoveryScratch(c.clientset, vmi, scratch); err != nil {
+			c.recorder.Eventf(vm, k8score.EventTypeWarning, common.FailedCreateVirtualMachineReason, "Error recovering the snapshot overlays: %v", err)
+			return vm, err
+		}
+	}
 
 	return vm, nil
 }
@@ -1654,7 +1654,9 @@ func syncVolumeMigration(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineIn
 		vm.Status.VolumeUpdateState.VolumeMigrationState = nil
 		// Clean-up the volume change label when the volume set has been restored
 		vmCond.RemoveCondition(vm, virtv1.VirtualMachineConditionType(virtv1.VirtualMachineInstanceVolumesChange))
-		vmCond.RemoveCondition(vm, virtv1.VirtualMachineManualRecoveryRequired)
+		if !snapshotoverlay.HasUncommittedOverlays(vm) {
+			vmCond.RemoveCondition(vm, virtv1.VirtualMachineManualRecoveryRequired)
+		}
 		return
 	}
 	if vmi == nil || vmi.IsFinal() {
@@ -1889,32 +1891,15 @@ func (c *Controller) createVMRevision(vm *virtv1.VirtualMachine) (string, error)
 
 // SetupVMIfromVM creates a VirtualMachineInstance object from one VirtualMachine object.
 func SetupVMIFromVM(vm *virtv1.VirtualMachine) *virtv1.VirtualMachineInstance {
-	vmi := libvmi.New()
-	vmi.ObjectMeta = *vm.Spec.Template.ObjectMeta.DeepCopy()
-	vmi.ObjectMeta.Name = vm.ObjectMeta.Name
-	vmi.ObjectMeta.GenerateName = ""
-	vmi.ObjectMeta.Namespace = vm.ObjectMeta.Namespace
-	vmi.Spec = *vm.Spec.Template.Spec.DeepCopy()
+	vmi := render.NewVMI(vm)
+	memorydump.RemoveDeprecatedVolumes(&vmi.Spec)
 
 	if hasStartPausedRequest(vm) {
 		strategy := virtv1.StartStrategyPaused
 		vmi.Spec.StartStrategy = &strategy
 	}
 
-	// prevent from retriggering memory dump after shutdown if memory dump is complete
-	if memorydump.HasCompleted(vm) {
-		vmi.Spec = *memorydump.RemoveMemoryDumpVolumeFromVMISpec(&vmi.Spec, vm.Status.MemoryDumpRequest.ClaimName)
-	}
-
-	setupStableFirmwareUUID(vm, vmi)
-
-	// TODO check if vmi labels exist, and when make sure that they match. For now just override them
-	vmi.ObjectMeta.Labels = vm.Spec.Template.ObjectMeta.Labels
-	vmi.ObjectMeta.OwnerReferences = []metav1.OwnerReference{
-		*metav1.NewControllerRef(vm, virtv1.VirtualMachineGroupVersionKind),
-	}
-
-	util.SetDefaultVolumeDisk(&vmi.Spec)
+	storagevmispec.SetDefaultVolumeDisk(&vmi.Spec)
 
 	return vmi
 }
@@ -1929,45 +1914,6 @@ func hasStartPausedRequest(vm *virtv1.VirtualMachine) bool {
 	return stateChange.Action == virtv1.StartRequest &&
 		hasPaused &&
 		pausedValue == virtv1.StartRequestDataPausedTrue
-}
-
-func hasStartRequest(vm *virtv1.VirtualMachine) bool {
-	if len(vm.Status.StateChangeRequests) == 0 {
-		return false
-	}
-
-	stateChange := vm.Status.StateChangeRequests[0]
-	return stateChange.Action == virtv1.StartRequest
-}
-
-func hasStopRequestForVMI(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) bool {
-	if len(vm.Status.StateChangeRequests) == 0 {
-		return false
-	}
-
-	stateChange := vm.Status.StateChangeRequests[0]
-	return stateChange.Action == virtv1.StopRequest &&
-		stateChange.UID != nil &&
-		*stateChange.UID == vmi.UID
-}
-
-// setStableUUID makes sure the VirtualMachineInstance being started has a 'stable' UUID.
-// The UUID is 'stable' if doesn't change across reboots.
-func setupStableFirmwareUUID(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) {
-
-	logger := log.Log.Object(vm)
-
-	if vmi.Spec.Domain.Firmware == nil {
-		vmi.Spec.Domain.Firmware = &virtv1.Firmware{}
-	}
-
-	existingUUID := vmi.Spec.Domain.Firmware.UUID
-	if existingUUID != "" {
-		logger.V(4).Infof("Using existing UUID '%s'", existingUUID)
-		return
-	}
-
-	vmi.Spec.Domain.Firmware.UUID = CalculateLegacyUUID(vmi.Name)
 }
 
 // listControllerFromNamespace takes a namespace and returns all VirtualMachines
@@ -2484,6 +2430,11 @@ func (c *Controller) updateStatus(vm, vmOrig *virtv1.VirtualMachine, vmi *virtv1
 	created := vmi != nil
 	vm.Status.Created = created
 
+	// Mirror the live VirtualMachineState PVC onto the VM status; keep the last known value once the VMI is gone.
+	if vmi != nil && vmi.Status.VirtualMachineStateVolume != nil {
+		vm.Status.VirtualMachineStateVolume = vmi.Status.VirtualMachineStateVolume.DeepCopy()
+	}
+
 	ready := false
 	if created {
 		ready = controller.NewVirtualMachineInstanceConditionManager().HasConditionWithStatus(vmi, virtv1.VirtualMachineInstanceReady, k8score.ConditionTrue)
@@ -2513,6 +2464,10 @@ func (c *Controller) updateStatus(vm, vmOrig *virtv1.VirtualMachine, vmi *virtv1
 	// On a successful migration, the volume change condition is removed and we need to detect the removal before the synchronization of the VMI
 	// condition to the VM
 	syncVolumeMigration(vm, vmi)
+	cleanupPending, err := snapshotoverlay.SyncUncommittedOverlays(vm, vmi)
+	if err != nil {
+		return err
+	}
 	syncConditions(vm, vmi, syncErr)
 	c.setPrintableStatus(vm, vmi)
 	cbt.SyncVMChangedBlockTrackingState(vm, vmi, c.clusterConfig, c.namespaceStore)
@@ -2522,6 +2477,10 @@ func (c *Controller) updateStatus(vm, vmOrig *virtv1.VirtualMachine, vmi *virtv1
 		if _, err := c.clientset.VirtualMachine(vm.Namespace).UpdateStatus(context.Background(), vm, v1.UpdateOptions{}); err != nil {
 			return err
 		}
+	}
+	if cleanupPending {
+		c.Queue.AddAfter(key, time.Second)
+		return nil
 	}
 	syncVMIDeleted := vmi != nil && vmi.IsWaitingForSync() && vmi.DeletionTimestamp != nil
 	if vmi != nil && (vmi.IsFinal() || syncVMIDeleted) && len(vmi.Finalizers) > 0 {
@@ -2556,6 +2515,7 @@ func (c *Controller) setPrintableStatus(vm *virtv1.VirtualMachine, vmi *virtv1.V
 		{virtv1.VirtualMachineStatusPaused, c.isVirtualMachineStatusPaused},
 		{virtv1.VirtualMachineStatusRunning, c.isVirtualMachineStatusRunning},
 		{virtv1.VirtualMachineStatusPvcNotFound, c.isVirtualMachineStatusPvcNotFound},
+		{virtv1.VirtualMachineStatusVMStateInUse, c.isVirtualMachineStatusVMStateInUse},
 		{virtv1.VirtualMachineStatusDataVolumeError, c.isVirtualMachineStatusDataVolumeError},
 		{virtv1.VirtualMachineStatusUnschedulable, c.isVirtualMachineStatusUnschedulable},
 		{virtv1.VirtualMachineStatusProvisioning, c.isVirtualMachineStatusProvisioning},
@@ -2617,7 +2577,7 @@ func (c *Controller) isVirtualMachineStatusProvisioning(vm *virtv1.VirtualMachin
 
 // isVirtualMachineStatusWaitingForVolumeBinding
 func (c *Controller) isVirtualMachineStatusWaitingForVolumeBinding(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) bool {
-	if !isSetToStart(vm, vmi) {
+	if !controller.IsSetToStart(vm, vmi) {
 		return false
 	}
 
@@ -2681,10 +2641,17 @@ func (c *Controller) isVirtualMachineStatusUnschedulable(vm *virtv1.VirtualMachi
 		k8score.PodReasonUnschedulable)
 }
 
+// isErrImagePullPrintableStatusReason reports whether a VMI Synchronized condition reason
+// should surface the VM ErrImagePull printable status.
+func isErrImagePullPrintableStatusReason(reason string) bool {
+	return reason == controller.ErrImagePullReason || reason == controller.InvalidImageNameReason
+}
+
 // isVirtualMachineStatusErrImagePull determines whether the VM status field should be set to "ErrImagePull"
 func (c *Controller) isVirtualMachineStatusErrImagePull(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) bool {
 	syncCond := controller.NewVirtualMachineInstanceConditionManager().GetCondition(vmi, virtv1.VirtualMachineInstanceSynchronized)
-	return syncCond != nil && syncCond.Status == k8score.ConditionFalse && syncCond.Reason == controller.ErrImagePullReason
+	return syncCond != nil && syncCond.Status == k8score.ConditionFalse &&
+		isErrImagePullPrintableStatusReason(syncCond.Reason)
 }
 
 // isVirtualMachineStatusImagePullBackOff determines whether the VM status field should be set to "ImagePullBackOff"
@@ -2695,10 +2662,22 @@ func (c *Controller) isVirtualMachineStatusImagePullBackOff(vm *virtv1.VirtualMa
 
 // isVirtualMachineStatusPvcNotFound determines whether the VM status field should be set to "FailedPvcNotFound".
 func (c *Controller) isVirtualMachineStatusPvcNotFound(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) bool {
+	cm := controller.NewVirtualMachineInstanceConditionManager()
+	return cm.HasConditionWithStatusAndReason(vmi,
+		virtv1.VirtualMachineInstanceSynchronized,
+		k8score.ConditionFalse,
+		controller.FailedPvcNotFoundReason) ||
+		cm.HasConditionWithStatusAndReason(vmi,
+			virtv1.VirtualMachineInstanceSynchronized,
+			k8score.ConditionFalse,
+			controller.VirtualMachineStatePVCNotFoundReason)
+}
+
+func (c *Controller) isVirtualMachineStatusVMStateInUse(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) bool {
 	return controller.NewVirtualMachineInstanceConditionManager().HasConditionWithStatusAndReason(vmi,
 		virtv1.VirtualMachineInstanceSynchronized,
 		k8score.ConditionFalse,
-		controller.FailedPvcNotFoundReason)
+		controller.VirtualMachineStateInUseReason)
 }
 
 // isVirtualMachineStatusDataVolumeError determines whether the VM status field should be set to "DataVolumeError"
@@ -2776,6 +2755,9 @@ func syncConditions(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstanc
 		string(virtv1.VirtualMachineReady):           nil,
 		string(virtv1.VirtualMachineFailure):         nil,
 		string(virtv1.VirtualMachineRestartRequired): nil,
+	}
+	if snapshotoverlay.HasUncommittedOverlays(vm) {
+		syncIgnoreMap[string(virtv1.VirtualMachineManualRecoveryRequired)] = nil
 	}
 	vmiCondMap := make(map[string]interface{})
 
@@ -3060,24 +3042,12 @@ func (c *Controller) syncRestartRequired(lastSeenVMSpec *virtv1.VirtualMachineSp
 		lastSeenVM.Spec.Template.Spec.Networks = currentVM.Spec.Template.Spec.Networks
 	}
 
-	// Neutralize firmware UUID changes if the VMI's UUID matches the VM's UUID.
-	// This happens when the firmware synchronizer persists the UUID to a VM that didn't have one.
-	if vmi != nil && vmi.Spec.Domain.Firmware != nil && currentVM.Spec.Template.Spec.Domain.Firmware != nil &&
-		vmi.Spec.Domain.Firmware.UUID == currentVM.Spec.Template.Spec.Domain.Firmware.UUID {
-		if lastSeenVM.Spec.Template.Spec.Domain.Firmware == nil {
-			lastSeenVM.Spec.Template.Spec.Domain.Firmware = &virtv1.Firmware{}
-		}
-		lastSeenVM.Spec.Template.Spec.Domain.Firmware.UUID = currentVM.Spec.Template.Spec.Domain.Firmware.UUID
-	}
-
 	if !equality.Semantic.DeepEqual(lastSeenVM.Spec.Template.Spec, currentVM.Spec.Template.Spec) {
 		setRestartRequired(vm, "a non-live-updatable field was changed in the template spec")
 		return true
 	}
 
-	// If no restart is needed, remove any existing RestartRequired condition.
-	// This handles cases where a previous condition was set but is no longer valid,
-	// such as when the firmware UUID synchronizer persisted a UUID that matches the VMI's UUID.
+	// If no restart is needed, remove any existing RestartRequired condition that is no longer valid.
 	vmConditionManager := controller.NewVirtualMachineConditionManager()
 	if vmConditionManager.HasCondition(vm, virtv1.VirtualMachineRestartRequired) {
 		vmConditionManager.RemoveCondition(vm, virtv1.VirtualMachineRestartRequired)
@@ -3331,20 +3301,15 @@ func (c *Controller) sync(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineI
 	if !c.satisfiedExpectations(key) {
 		return vm, vmi, nil, nil
 	}
+
+	if err := snapshotoverlay.HandlePendingRecovery(c.clientset, c.pvcStore, vm, vmi); err != nil {
+		return vm, vmi, common.NewSyncError(fmt.Errorf("Error recovering the snapshot overlays: %w", err), failedCreateReason), nil
+	}
 	vmCopy := vm.DeepCopy()
 	vm.Spec.RunStrategy = origRunStrategy
 
 	if c.netSynchronizer != nil {
 		syncedVM, err := c.netSynchronizer.Sync(vmCopy, vmi)
-		if err != nil {
-			return vm, vmi, handleSynchronizerErr(err), nil
-		}
-		vmCopy.ObjectMeta = syncedVM.ObjectMeta
-		vmCopy.Spec = syncedVM.Spec
-	}
-
-	if c.firmwareSynchronizer != nil {
-		syncedVM, err := c.firmwareSynchronizer.Sync(vmCopy, vmi)
 		if err != nil {
 			return vm, vmi, handleSynchronizerErr(err), nil
 		}
@@ -3359,6 +3324,8 @@ func (c *Controller) sync(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineI
 	if err := c.handleDeclarativeVolumeHotplug(vmCopy, vmi); err != nil {
 		return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered while handling declarative hotplug volumes: %v", err), hotplugVolumeErrorReason), nil
 	}
+
+	memorydump.RemoveDeprecatedVolumes(&vmCopy.Spec.Template.Spec)
 
 	if err := memorydump.HandleRequest(c.clientset, vmCopy, vmi, c.pvcStore); err != nil {
 		return vm, vmi, common.NewSyncError(fmt.Errorf("Error encountered while handling memory dump request: %v", err), memorydump.ErrorReason), nil
@@ -3446,22 +3413,6 @@ func (c *Controller) resolveControllerRef(namespace string, controllerRef *metav
 		return nil
 	}
 	return vm.(*virtv1.VirtualMachine)
-}
-
-func AutoAttachInputDevice(vmi *virtv1.VirtualMachineInstance) {
-	autoAttachInput := vmi.Spec.Domain.Devices.AutoattachInputDevice
-	// Default to False if nil and return, otherwise return if input devices are already present
-	if autoAttachInput == nil || !*autoAttachInput || len(vmi.Spec.Domain.Devices.Inputs) > 0 {
-		return
-	}
-	// Only add the device with an alias here. Preferences for the bus and type might
-	// be applied later and if not the VMI mutation webhook will apply defaults for both.
-	vmi.Spec.Domain.Devices.Inputs = append(
-		vmi.Spec.Domain.Devices.Inputs,
-		virtv1.Input{
-			Name: "default-0",
-		},
-	)
 }
 
 func (c *Controller) handleMemoryHotplugRequest(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) error {

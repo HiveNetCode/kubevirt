@@ -42,6 +42,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	k8sv1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -92,8 +93,8 @@ const (
 	NAMESPACE = "kubevirt-test"
 
 	// +1 for ContainerPathVolumes webhook (always enabled in tests)
-	resourceCount = 96 + virtTemplateResourceCount
-	patchCount    = 64 + virtTemplatePatchCount
+	resourceCount = 94 + virtTemplateResourceCount
+	patchCount    = 62 + virtTemplatePatchCount
 	updateCount   = 33 + virtTemplateUpdateCount
 
 	// 1 because a temporary validation webhook is created to block new CRDs until api server is deployed
@@ -121,6 +122,11 @@ var (
 		components.NewVirtualMachineBackupTrackerCrd, components.NewPluginCrd,
 	}
 	numCRDs = len(crdFunctions) + numVirtTemplateCRDs
+
+	// installStrategyConfigMapCache caches the encoded install-strategy configmap by deployment ID.
+	// NewInstallStrategyConfigMap is expensive (gzip+base64 encoding of all manifests), and many
+	// tests call addInstallStrategy with the same config, so we reuse the result across test runs.
+	installStrategyConfigMapCache = map[string]*k8sv1.ConfigMap{}
 )
 
 type KubeVirtTestData struct {
@@ -203,6 +209,9 @@ func (k *KubeVirtTestData) BeforeTest() {
 	informers.APIService, _ = testutils.NewFakeInformerFor(&apiregv1.APIService{})
 	informers.SCC, _ = testutils.NewFakeInformerFor(&secv1.SecurityContextConstraints{})
 	informers.Route, _ = testutils.NewFakeInformerFor(&routev1.Route{})
+	informers.SynchronizationService, _ = testutils.NewFakeInformerFor(&k8sv1.Service{})
+	informers.SynchronizationIngress, _ = testutils.NewFakeInformerFor(&networkingv1.Ingress{})
+	informers.SynchronizationRoute, _ = testutils.NewFakeInformerFor(&routev1.Route{})
 	informers.InstallStrategyConfigMap, _ = testutils.NewFakeInformerFor(&k8sv1.ConfigMap{})
 	informers.InstallStrategyJob, _ = testutils.NewFakeInformerFor(&batchv1.Job{})
 	informers.InfrastructurePod, _ = testutils.NewFakeInformerFor(&k8sv1.Pod{})
@@ -1231,6 +1240,20 @@ func enableFeatureGate(kv *v1.KubeVirt, fg string) {
 	)
 }
 
+func disableFeatureGate(kv *v1.KubeVirt, fg string) {
+	if kv.Spec.Configuration.DeveloperConfiguration == nil {
+		kv.Spec.Configuration.DeveloperConfiguration = &v1.DeveloperConfiguration{}
+	}
+	kv.Spec.Configuration.DeveloperConfiguration.DisabledFeatureGates = append(
+		kv.Spec.Configuration.DeveloperConfiguration.DisabledFeatureGates,
+		fg,
+	)
+}
+
+func disableTemplateFeatureGate(kv *v1.KubeVirt) {
+	disableFeatureGate(kv, featuregate.Template)
+}
+
 func enableContainerPathVolumesFeatureGate(kv *v1.KubeVirt) {
 	enableFeatureGate(kv, featuregate.ContainerPathVolumesGate)
 }
@@ -1260,7 +1283,7 @@ func (k *KubeVirtTestData) addAllWithExclusionMap(config *util.KubeVirtDeploymen
 	all = append(all, rbac.GetAllCluster()...)
 	all = append(all, rbac.GetAllApiServer(NAMESPACE)...)
 	all = append(all, rbac.GetAllHandler(NAMESPACE)...)
-	all = append(all, rbac.GetAllController(NAMESPACE, true)...)
+	all = append(all, rbac.GetAllController(NAMESPACE)...)
 	all = append(all, rbac.GetAllExportProxy(NAMESPACE)...)
 	all = append(all, rbac.GetAllSynchronizationController(NAMESPACE)...)
 
@@ -1306,15 +1329,12 @@ func (k *KubeVirtTestData) addAllWithExclusionMap(config *util.KubeVirtDeploymen
 	caSecrets := components.NewCACertSecrets(NAMESPACE)
 	var caSecret *k8sv1.Secret
 	var caExportSecret *k8sv1.Secret
-	var caBackupSecret *k8sv1.Secret
 	for _, ca := range caSecrets {
 		switch ca.Name {
 		case components.KubeVirtCASecretName:
 			caSecret = ca
 		case components.KubeVirtExportCASecretName:
 			caExportSecret = ca
-		case components.KubeVirtBackupCASecretName:
-			caBackupSecret = ca
 		}
 	}
 	components.PopulateSecretWithCertificate(caSecret, nil, &metav1.Duration{Duration: apply.Duration7d})
@@ -1328,24 +1348,15 @@ func (k *KubeVirtTestData) addAllWithExclusionMap(config *util.KubeVirtDeploymen
 	caExportBundle := cert.EncodeCertPEM(caExportCert.Leaf)
 	all = append(all, caExportSecret)
 
-	caBackupDuration := metav1.Duration{Duration: time.Hour * 24 * 7} // 7 Days
-	components.PopulateSecretWithCertificate(caBackupSecret, nil, &caBackupDuration)
-	caBackupCert, _ := components.LoadCertificates(caBackupSecret)
-	caBackupBundle := cert.EncodeCertPEM(caBackupCert.Leaf)
-	all = append(all, caBackupSecret)
-
 	configMaps := components.NewCAConfigMaps(NAMESPACE)
 	var caConfigMap *k8sv1.ConfigMap
 	var caExportConfigMap *k8sv1.ConfigMap
-	var caBackupConfigMap *k8sv1.ConfigMap
 	for _, cm := range configMaps {
 		switch cm.Name {
 		case components.KubeVirtCASecretName:
 			caConfigMap = cm
 		case components.KubeVirtExportCASecretName:
 			caExportConfigMap = cm
-		case components.KubeVirtBackupCASecretName:
-			caBackupConfigMap = cm
 		}
 	}
 
@@ -1353,8 +1364,6 @@ func (k *KubeVirtTestData) addAllWithExclusionMap(config *util.KubeVirtDeploymen
 	all = append(all, caConfigMap)
 	caExportConfigMap.Data = map[string]string{components.CABundleKey: string(caExportBundle)}
 	all = append(all, caExportConfigMap)
-	caBackupConfigMap.Data = map[string]string{components.CABundleKey: string(caBackupBundle)}
-	all = append(all, caBackupConfigMap)
 
 	// webhooks and apiservice
 	validatingWebhook := components.NewVirtAPIValidatingWebhookConfiguration(config.GetNamespace())
@@ -1401,10 +1410,7 @@ func (k *KubeVirtTestData) addAllWithExclusionMap(config *util.KubeVirtDeploymen
 	userName := fmt.Sprintf("system:serviceaccount:%s:%s", config.GetNamespace(), components.HandlerServiceAccountName)
 	all = append(all, vap.NewHandlerV1ValidatingAdmissionPolicy(userName), vap.NewHandlerV1ValidatingAdmissionPolicyBinding())
 	if config.PluginsEnabled() {
-		all = append(all, vap.NewPluginValidatingAdmissionPolicy(), vap.NewPluginValidatingAdmissionPolicyBinding())
-		all = append(all, vap.NewPluginWarningAdmissionPolicy(), vap.NewPluginWarningAdmissionPolicyBinding())
 		all = append(all, vap.NewSidecarSubPathValidatingAdmissionPolicy(), vap.NewSidecarSubPathValidatingAdmissionPolicyBinding())
-		all = append(all, vap.NewPluginSocketPathValidatingAdmissionPolicy(), vap.NewPluginSocketPathValidatingAdmissionPolicyBinding())
 	}
 
 	if config.VirtTemplateDeploymentEnabled() {
@@ -1540,7 +1546,7 @@ func (k *KubeVirtTestData) shouldExpectInstallStrategyDeletion() {
 		deleted, ok := action.(testing.DeleteAction)
 		Expect(ok).To(BeTrue())
 		switch deleted.GetName() {
-		case components.KubeVirtCASecretName, components.KubeVirtExportCASecretName, components.KubeVirtBackupCASecretName:
+		case components.KubeVirtCASecretName, components.KubeVirtExportCASecretName:
 			return false, nil, nil
 		}
 		var key string
@@ -1637,28 +1643,6 @@ func (k *KubeVirtTestData) makeHandlerReady() {
 	}
 }
 
-func (k *KubeVirtTestData) makeHandlerComplete() {
-	exists := false
-	var obj interface{}
-	// we need to wait until the daemonset exists
-	for !exists {
-		obj, exists, _ = k.controller.stores.DaemonSetCache.GetByKey(NAMESPACE + "/virt-handler")
-		if exists {
-			handler, _ := obj.(*appsv1.DaemonSet)
-			handlerNew := handler.DeepCopy()
-			maxUnavailable := intstr.FromInt(1)
-			handlerNew.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateDaemonSet{
-				MaxUnavailable: &maxUnavailable,
-			}
-			handlerNew.Spec.Template.Spec.Containers[0].Args = append(handlerNew.Spec.Template.Spec.Containers[0].Args, "migration-cn-types")
-			k.controller.stores.DaemonSetCache.Update(handlerNew)
-			key, err := kubecontroller.KeyFunc(handlerNew)
-			Expect(err).To(Not(HaveOccurred()))
-			k.mockQueue.Add(key)
-		}
-	}
-}
-
 func (k *KubeVirtTestData) addDummyValidationWebhook() {
 	version := fmt.Sprintf("rand-%s", rand.String(10))
 	registry := fmt.Sprintf("rand-%s", rand.String(10))
@@ -1685,10 +1669,16 @@ func (k *KubeVirtTestData) addValidatingWebhook(wh *admissionregistrationv1.Vali
 }
 
 func (k *KubeVirtTestData) addInstallStrategy(config *util.KubeVirtDeploymentConfig) {
-	// install strategy config
-	resource, err := install.NewInstallStrategyConfigMap(config, "openshift-monitoring", NAMESPACE)
-	Expect(err).ToNot(HaveOccurred())
+	cached, ok := installStrategyConfigMapCache[config.GetDeploymentID()]
+	if !ok {
+		var err error
+		cached, err = install.NewInstallStrategyConfigMap(config, "openshift-monitoring", NAMESPACE)
+		Expect(err).ToNot(HaveOccurred())
+		installStrategyConfigMapCache[config.GetDeploymentID()] = cached
+	}
 
+	// Each test needs a unique copy
+	resource := cached.DeepCopy()
 	resource.Name = fmt.Sprintf("%s-%s", resource.Name, rand.String(10))
 
 	injectMetadata(&resource.ObjectMeta, config)
@@ -1994,7 +1984,7 @@ var _ = Describe("KubeVirt Operator", func() {
 			kvTestData.shouldExpectInstallStrategyDeletion()
 			kvTestData.controller.Execute()
 			kv = kvTestData.getLatestKubeVirt(kv)
-			shouldExpectHCOConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionFalse, k8sv1.ConditionFalse)
+			shouldExpectStatusConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionFalse, k8sv1.ConditionFalse)
 		})
 
 		It("delete temporary validation webhook once virt-api is deployed", func() {
@@ -2219,7 +2209,7 @@ var _ = Describe("KubeVirt Operator", func() {
 			// be called once isReady() returns true (virt-template pods are still starting).
 			Expect(kv.Status.ObservedDeploymentID).To(Equal(initialObservedID))
 			// isUpdating() stayed true throughout, so Available remains True.
-			shouldExpectHCOConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionTrue, k8sv1.ConditionTrue)
+			shouldExpectStatusConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionTrue, k8sv1.ConditionTrue)
 
 			// Second cycle: mark all pods ready (including virt-template) and verify
 			// that ObservedDeploymentID is now advanced to the new config's ID.
@@ -2281,7 +2271,6 @@ var _ = Describe("KubeVirt Operator", func() {
 			kvTestData.addPodsAndPodDisruptionBudgets(kvTestData.defaultConfig, kv)
 			kvTestData.makeDeploymentsReady(kv)
 			kvTestData.makeHandlerReady()
-			kvTestData.makeHandlerComplete()
 
 			kvTestData.fakeNamespaceModificationEvent()
 			kvTestData.shouldExpectNamespacePatch()
@@ -2296,15 +2285,14 @@ var _ = Describe("KubeVirt Operator", func() {
 
 			kvTestData.controller.Execute()
 
-			// add one for the namespace
-			Expect(kvTestData.totalPatches).To(Equal(numGenerations + 1))
+			// +1 for the daemonset canary patch, +1 for the namespace labels
+			Expect(kvTestData.totalPatches).To(Equal(numGenerations + 2))
 
 			// all these resources should be tracked by there generation so everyone that has been added should now be patched
 			// since they where the `lastGeneration` was set to -1 on the KubeVirt CR
 			Expect(kvTestData.resourceChanges["mutatingwebhookconfigurations"][Patched]).To(Equal(kvTestData.resourceChanges["mutatingwebhookconfigurations"][Added]))
 			Expect(kvTestData.resourceChanges["validatingwebhookconfigurations"][Patched]).To(Equal(kvTestData.resourceChanges["validatingwebhookconfigurations"][Added]))
 			Expect(kvTestData.resourceChanges["deployments"][Patched]).To(Equal(kvTestData.resourceChanges["deployments"][Added]))
-			// Expecting to drop certificate
 			Expect(kvTestData.resourceChanges["daemonsets"][Patched]).To(Equal(kvTestData.resourceChanges["daemonsets"][Added]))
 		})
 
@@ -2450,6 +2438,72 @@ var _ = Describe("KubeVirt Operator", func() {
 
 			Expect(err).ToNot(HaveOccurred())
 			Expect(job.Spec.Template.Spec.Containers[0].Env).To(ContainElement(k8sv1.EnvVar{Name: envKey, Value: envVal}))
+		})
+
+		Context("install strategy job relationship labels", func() {
+			var kvTestData KubeVirtTestData
+			var deploymentConfig *util.KubeVirtDeploymentConfig
+
+			BeforeEach(func() {
+				kvTestData = KubeVirtTestData{}
+				kvTestData.BeforeTest()
+				DeferCleanup(kvTestData.AfterTest)
+				deploymentConfig = kvTestData.getConfig("registry", "v9.9.9")
+			})
+
+			DescribeTable("should label the install strategy job and its pods", func(productProperties, expectedJobLabels, expectedPodLabels map[string]string) {
+				deploymentConfig.AdditionalProperties = productProperties
+				installStrategyJob, err := kvTestData.controller.generateInstallStrategyJob(nil, deploymentConfig)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(installStrategyJob.Labels).To(Equal(expectedJobLabels))
+				Expect(installStrategyJob.Spec.Template.Labels).To(Equal(expectedPodLabels))
+			},
+				Entry("with configured product values", map[string]string{
+					util.ProductNameKey:      "test-product",
+					util.ProductVersionKey:   "test-version",
+					util.ProductComponentKey: "test-component",
+				}, map[string]string{
+					v1.AppLabel:             "",
+					v1.ManagedByLabel:       v1.ManagedByLabelOperatorValue,
+					v1.InstallStrategyLabel: "",
+					v1.AppPartOfLabel:       "test-product",
+					v1.AppVersionLabel:      "test-version",
+					v1.AppComponentLabel:    "test-component",
+				}, map[string]string{
+					v1.AppLabel:                          virtOperatorJobAppLabel,
+					v1.AllowAccessClusterServicesNPLabel: "true",
+					v1.ManagedByLabel:                    v1.ManagedByLabelOperatorValue,
+					v1.AppPartOfLabel:                    "test-product",
+					v1.AppVersionLabel:                   "test-version",
+					v1.AppComponentLabel:                 "test-component",
+				}),
+				Entry("without configured product values", nil, map[string]string{
+					v1.AppLabel:             "",
+					v1.ManagedByLabel:       v1.ManagedByLabelOperatorValue,
+					v1.InstallStrategyLabel: "",
+					v1.AppComponentLabel:    v1.AppComponent,
+				}, map[string]string{
+					v1.AppLabel:                          virtOperatorJobAppLabel,
+					v1.AllowAccessClusterServicesNPLabel: "true",
+					v1.ManagedByLabel:                    v1.ManagedByLabelOperatorValue,
+					v1.AppComponentLabel:                 v1.AppComponent,
+				}),
+				Entry("with invalid product values", map[string]string{
+					util.ProductNameKey:      "invalid/name",
+					util.ProductVersionKey:   "invalid/version",
+					util.ProductComponentKey: "invalid/component",
+				}, map[string]string{
+					v1.AppLabel:             "",
+					v1.ManagedByLabel:       v1.ManagedByLabelOperatorValue,
+					v1.InstallStrategyLabel: "",
+					v1.AppComponentLabel:    v1.AppComponent,
+				}, map[string]string{
+					v1.AppLabel:                          virtOperatorJobAppLabel,
+					v1.AllowAccessClusterServicesNPLabel: "true",
+					v1.ManagedByLabel:                    v1.ManagedByLabelOperatorValue,
+					v1.AppComponentLabel:                 v1.AppComponent,
+				}),
+			)
 		})
 
 		It("should use custom virt-operator image if provided", func() {
@@ -2758,7 +2812,7 @@ var _ = Describe("KubeVirt Operator", func() {
 			Expect(kv.Status.Phase).To(Equal(v1.KubeVirtPhaseDeploying))
 			Expect(kv.Status.Conditions).To(HaveLen(3))
 			Expect(kv.ObjectMeta.Finalizers).To(HaveLen(1))
-			shouldExpectHCOConditions(kv, k8sv1.ConditionFalse, k8sv1.ConditionTrue, k8sv1.ConditionFalse)
+			shouldExpectStatusConditions(kv, k8sv1.ConditionFalse, k8sv1.ConditionTrue, k8sv1.ConditionFalse)
 
 			// 7 in total are yet missing at this point
 			// because waiting on controller, controller's PDB and virt-handler daemonset until API server deploys successfully
@@ -2876,7 +2930,7 @@ var _ = Describe("KubeVirt Operator", func() {
 
 			kv = kvTestData.getLatestKubeVirt(kv)
 			// conditions should reflect an ongoing update
-			shouldExpectHCOConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionTrue, k8sv1.ConditionTrue)
+			shouldExpectStatusConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionTrue, k8sv1.ConditionTrue)
 
 			// on rollback or create, api server must be online first before controllers and daemonset.
 			// On rollback this prevents someone from posting invalid specs to
@@ -2947,7 +3001,7 @@ var _ = Describe("KubeVirt Operator", func() {
 
 			kv = kvTestData.getLatestKubeVirt(kv)
 			// conditions should reflect an ongoing update
-			shouldExpectHCOConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionTrue, k8sv1.ConditionTrue)
+			shouldExpectStatusConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionTrue, k8sv1.ConditionTrue)
 
 			Expect(kvTestData.totalUpdates).To(Equal(updateCount))
 
@@ -3023,7 +3077,7 @@ var _ = Describe("KubeVirt Operator", func() {
 
 			kv = kvTestData.getLatestKubeVirt(kv)
 			// conditions should reflect an ongoing update
-			shouldExpectHCOConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionTrue, k8sv1.ConditionTrue)
+			shouldExpectStatusConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionTrue, k8sv1.ConditionTrue)
 
 			Expect(kvTestData.totalUpdates).To(Equal(updateCount))
 
@@ -3544,7 +3598,7 @@ var _ = Describe("KubeVirt Operator", func() {
 
 			kv = kvTestData.getLatestKubeVirt(kv)
 			// conditions should reflect a successful update
-			shouldExpectHCOConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionFalse, k8sv1.ConditionFalse)
+			shouldExpectStatusConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionFalse, k8sv1.ConditionFalse)
 
 			// -1 for virt-handler which is already updated
 			Expect(kvTestData.totalPatches).To(Equal(patchCount - 1))
@@ -3615,7 +3669,7 @@ var _ = Describe("KubeVirt Operator", func() {
 
 			kv = kvTestData.getLatestKubeVirt(kv)
 			// conditions should reflect a successful update
-			shouldExpectHCOConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionFalse, k8sv1.ConditionFalse)
+			shouldExpectStatusConditions(kv, k8sv1.ConditionTrue, k8sv1.ConditionFalse, k8sv1.ConditionFalse)
 
 			o, exists, err := kvTestData.controller.stores.DeploymentCache.GetByKey(fmt.Sprintf("%s/%s", NAMESPACE, "virt-exportproxy"))
 			Expect(err).ToNot(HaveOccurred())
@@ -3739,7 +3793,7 @@ var _ = Describe("KubeVirt Operator", func() {
 			kv = kvTestData.getLatestKubeVirt(kv)
 			Expect(kv.Status.Phase).To(Equal(v1.KubeVirtPhaseDeleted))
 			Expect(kv.Status.Conditions).To(HaveLen(3))
-			shouldExpectHCOConditions(kv, k8sv1.ConditionFalse, k8sv1.ConditionFalse, k8sv1.ConditionTrue)
+			shouldExpectStatusConditions(kv, k8sv1.ConditionFalse, k8sv1.ConditionFalse, k8sv1.ConditionTrue)
 		})
 
 		It("should remove poddisruptionbudgets on deletion", func() {
@@ -3843,7 +3897,7 @@ var _ = Describe("KubeVirt Operator", func() {
 			expectedUncreatedResources := 5 + virtTemplateResourceCount
 
 			// KV should be progressing, resources have been added, but they are not all ready yet
-			shouldExpectHCOConditions(kvTestData.getLatestKubeVirt(kv), k8sv1.ConditionFalse, k8sv1.ConditionTrue, k8sv1.ConditionFalse)
+			shouldExpectStatusConditions(kvTestData.getLatestKubeVirt(kv), k8sv1.ConditionFalse, k8sv1.ConditionTrue, k8sv1.ConditionFalse)
 			Expect(kvTestData.totalAdds).To(Equal(resourceCount - expectedUncreatedResources + expectedTemporaryResources + externalCAConfigMapCount))
 			Expect(virtTemplateResourcesFound()).To(BeFalse())
 		},
@@ -3933,7 +3987,7 @@ var _ = Describe("KubeVirt Operator", func() {
 			kvTestData.controller.Execute()
 
 			// KV should be available, resources have been deleted and all others are already ready
-			shouldExpectHCOConditions(kvTestData.getLatestKubeVirt(newKv), k8sv1.ConditionTrue, k8sv1.ConditionFalse, k8sv1.ConditionFalse)
+			shouldExpectStatusConditions(kvTestData.getLatestKubeVirt(newKv), k8sv1.ConditionTrue, k8sv1.ConditionFalse, k8sv1.ConditionFalse)
 			Expect(kvTestData.totalDeletions).To(Equal(virtTemplateResourceCount))
 			Expect(virtTemplateResourcesFound()).To(BeFalse())
 		})
@@ -3994,7 +4048,7 @@ var _ = Describe("KubeVirt Operator", func() {
 			kvTestData.controller.Execute()
 
 			// KV should be progressing, resources have been added, but they are not all ready yet
-			shouldExpectHCOConditions(kvTestData.getLatestKubeVirt(newKv), k8sv1.ConditionFalse, k8sv1.ConditionTrue, k8sv1.ConditionFalse)
+			shouldExpectStatusConditions(kvTestData.getLatestKubeVirt(newKv), k8sv1.ConditionFalse, k8sv1.ConditionTrue, k8sv1.ConditionFalse)
 			Expect(kvTestData.totalAdds).To(Equal(virtTemplateResourceCount + externalCAConfigMapCount))
 		})
 	})
@@ -4008,14 +4062,17 @@ var _ = Describe("KubeVirt Operator", func() {
 			DeferCleanup(kvTestData.AfterTest)
 		})
 
-		It("should not create virt-launcher-pod-mutator webhook when disabled", func() {
+		DescribeTable("should reconcile virt-launcher-pod-mutator webhook on installation", func(disabled bool) {
 			kv := &v1.KubeVirt{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-install",
 					Namespace: NAMESPACE,
 				},
 			}
-			// ContainerPathVolumes NOT enabled
+			disableTemplateFeatureGate(kv)
+			if disabled {
+				disableFeatureGate(kv, featuregate.ContainerPathVolumesGate)
+			}
 			config := util.GetTargetConfigFromKVWithEnvVarManager(kv, kvTestData.mockEnvVarManager)
 
 			kubecontroller.SetLatestApiVersionAnnotation(kv)
@@ -4038,8 +4095,21 @@ var _ = Describe("KubeVirt Operator", func() {
 
 			_, exists, err := kvTestData.controller.stores.MutatingWebhookCache.GetByKey(components.VirtLauncherPodMutatingWebhookName)
 			Expect(err).ToNot(HaveOccurred())
-			Expect(exists).To(BeFalse(), "virt-launcher-pod-mutator webhook should not exist when ContainerPathVolumes is disabled")
-		})
+			Expect(exists).To(Equal(!disabled))
+
+			if disabled {
+				for _, action := range kvTestData.kubeClient.Actions() {
+					if action.GetVerb() != "get" || action.GetResource().Resource != "mutatingwebhookconfigurations" {
+						continue
+					}
+					Expect(action.(testing.GetAction).GetName()).ToNot(Equal(components.VirtLauncherPodMutatingWebhookName),
+						"the informer cache should be trusted instead of querying the API server for a disabled webhook")
+				}
+			}
+		},
+			Entry("creates the webhook by default", false),
+			Entry("does not create the webhook when explicitly disabled", true),
+		)
 
 		It("should delete virt-launcher-pod-mutator webhook when ContainerPathVolumes is disabled after being enabled", func() {
 			// Create existing KV with ContainerPathVolumes enabled
@@ -4056,7 +4126,9 @@ var _ = Describe("KubeVirt Operator", func() {
 			// Create new KV with ContainerPathVolumes disabled
 			newKv := kv.DeepCopy()
 			newKv.ObjectMeta.Generation = 2
-			newKv.Spec.Configuration.DeveloperConfiguration = &v1.DeveloperConfiguration{}
+			newKv.Spec.Configuration.DeveloperConfiguration = &v1.DeveloperConfiguration{
+				DisabledFeatureGates: []string{featuregate.ContainerPathVolumesGate},
+			}
 			newConfig := util.GetTargetConfigFromKVWithEnvVarManager(newKv, kvTestData.mockEnvVarManager)
 
 			kvTestData.deleteFromCache = true
@@ -4096,7 +4168,8 @@ var _ = Describe("KubeVirt Operator", func() {
 					Finalizers: []string{util.KubeVirtFinalizer},
 				},
 			}
-			// ContainerPathVolumes NOT enabled
+			disableTemplateFeatureGate(kv)
+			disableFeatureGate(kv, featuregate.ContainerPathVolumesGate)
 			config := util.GetTargetConfigFromKVWithEnvVarManager(kv, kvTestData.mockEnvVarManager)
 
 			// Create new KV with ContainerPathVolumes enabled
@@ -4272,7 +4345,7 @@ func injectMetadata(objectMeta *metav1.ObjectMeta, config *util.KubeVirtDeployme
 	}
 }
 
-func shouldExpectHCOConditions(kv *v1.KubeVirt, available k8sv1.ConditionStatus, progressing k8sv1.ConditionStatus, degraded k8sv1.ConditionStatus) {
+func shouldExpectStatusConditions(kv *v1.KubeVirt, available k8sv1.ConditionStatus, progressing k8sv1.ConditionStatus, degraded k8sv1.ConditionStatus) {
 	getType := func(c v1.KubeVirtCondition) v1.KubeVirtConditionType { return c.Type }
 	getStatus := func(c v1.KubeVirtCondition) k8sv1.ConditionStatus { return c.Status }
 	Expect(kv.Status.Conditions).To(ContainElement(

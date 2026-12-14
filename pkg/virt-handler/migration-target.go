@@ -24,8 +24,6 @@ import (
 	"encoding/json"
 	goerror "errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -51,12 +49,12 @@ import (
 
 	"kubevirt.io/kubevirt/pkg/controller"
 	cmdv1 "kubevirt.io/kubevirt/pkg/handler-launcher-com/cmd/v1"
-	hostdisk "kubevirt.io/kubevirt/pkg/host-disk"
 	"kubevirt.io/kubevirt/pkg/hypervisor"
 	metrics "kubevirt.io/kubevirt/pkg/monitoring/metrics/common/vmisync"
 	"kubevirt.io/kubevirt/pkg/network/domainspec"
 	netsetup "kubevirt.io/kubevirt/pkg/network/setup"
 	"kubevirt.io/kubevirt/pkg/pointer"
+	"kubevirt.io/kubevirt/pkg/safepath"
 	"kubevirt.io/kubevirt/pkg/storage/cbt"
 	"kubevirt.io/kubevirt/pkg/util/hardware"
 	"kubevirt.io/kubevirt/pkg/util/migrations"
@@ -71,8 +69,8 @@ import (
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
 )
 
-type netBindingPluginMemoryCalculator interface {
-	Calculate(vmi *v1.VirtualMachineInstance, registeredPlugins map[string]v1.InterfaceBindingPlugin) resource.Quantity
+type memoryOverheadCalculator interface {
+	Calculate(vmi *v1.VirtualMachineInstance) resource.Quantity
 }
 
 type passtRepairTargetHandler interface {
@@ -81,38 +79,45 @@ type passtRepairTargetHandler interface {
 
 type MigrationTargetController struct {
 	*BaseController
-	capabilities                     *libvirtxml.Caps
-	containerDiskMounter             containerdisk.Mounter
-	hotplugVolumeMounter             hotplugvolume.VolumeMounter
-	migrationIpAddress               string
-	netBindingPluginMemoryCalculator netBindingPluginMemoryCalculator
-	netConf                          netconf
-	passtRepairHandler               passtRepairTargetHandler
-	pluginExecutor                   plugins.NodeHookExecutor
-	vmiExpectations                  *controller.UIDTrackingControllerExpectations
+	capabilities              *libvirtxml.Caps
+	containerDiskMounter      containerdisk.Mounter
+	hotplugVolumeMounter      hotplugvolume.VolumeMounter
+	migrationIpAddress        string
+	memoryOverheadCalculators []memoryOverheadCalculator
+	netConf                   netconf
+	passtRepairHandler        passtRepairTargetHandler
+	pluginExecutor            plugins.NodeHookExecutor
+	vmiExpectations           *controller.UIDTrackingControllerExpectations
+	migrationProxy            targetProxyManager
+}
+
+type targetProxyManager interface {
+	StartTargetListener(key string, mountRoot *safepath.Path, targetUnixFiles []string) error
+	GetTargetListenerPorts(key string) map[string]int
+	StopTargetListener(key string)
 }
 
 func NewMigrationTargetController(
 	recorder record.EventRecorder,
-	clientset kubecli.KubevirtClient,
+	virtClient kubecli.KubevirtClient,
 	host string,
-	virtPrivateDir string,
-	kubeletPodsDir string,
 	migrationIpAddress string,
 	launcherClients launcherclients.LauncherClientsManager,
 	vmiInformer cache.SharedIndexInformer,
 	domainInformer cache.SharedInformer,
 	clusterConfig *virtconfig.ClusterConfig,
 	podIsolationDetector isolation.PodIsolationDetector,
-	migrationProxy migrationproxy.ProxyManager,
+	migrationProxy targetProxyManager,
 	virtLauncherFSRunDirPattern string,
 	capabilities *libvirtxml.Caps,
 	netConf netconf,
 	netStat netstat,
-	netBindingPluginMemoryCalculator netBindingPluginMemoryCalculator,
 	passtRepairHandler passtRepairTargetHandler,
 	pluginStore cache.Store,
 	pluginExecutor plugins.NodeHookExecutor,
+	cdMounter containerdisk.Mounter,
+	hvMounter hotplugvolume.VolumeMounter,
+	memoryOverheadCalculators ...memoryOverheadCalculator,
 ) (*MigrationTargetController, error) {
 	queue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
 		workqueue.DefaultTypedControllerRateLimiter[string](),
@@ -126,14 +131,13 @@ func NewMigrationTargetController(
 		logger,
 		host,
 		recorder,
-		clientset,
+		virtClient,
 		queue,
 		vmiInformer,
 		domainInformer,
 		clusterConfig,
 		podIsolationDetector,
 		launcherClients,
-		migrationProxy,
 		virtLauncherFSRunDirPattern,
 		netStat,
 		hypervisor.NewHypervisorNodeInformation(hypervisorName),
@@ -144,27 +148,18 @@ func NewMigrationTargetController(
 		return nil, err
 	}
 
-	containerDiskState := filepath.Join(virtPrivateDir, "container-disk-mount-state")
-	if err := os.MkdirAll(containerDiskState, 0o700); err != nil {
-		return nil, err
-	}
-
-	hotplugState := filepath.Join(virtPrivateDir, "hotplug-volume-mount-state")
-	if err := os.MkdirAll(hotplugState, 0o700); err != nil {
-		return nil, err
-	}
-
 	c := &MigrationTargetController{
-		BaseController:                   baseCtrl,
-		capabilities:                     capabilities,
-		containerDiskMounter:             containerdisk.NewMounter(podIsolationDetector, containerDiskState, clusterConfig),
-		hotplugVolumeMounter:             hotplugvolume.NewVolumeMounter(hotplugState, kubeletPodsDir, host),
-		migrationIpAddress:               migrationIpAddress,
-		netBindingPluginMemoryCalculator: netBindingPluginMemoryCalculator,
-		netConf:                          netConf,
-		passtRepairHandler:               passtRepairHandler,
-		pluginExecutor:                   pluginExecutor,
-		vmiExpectations:                  controller.NewUIDTrackingControllerExpectations(controller.NewControllerExpectations()),
+		BaseController:            baseCtrl,
+		capabilities:              capabilities,
+		containerDiskMounter:      cdMounter,
+		hotplugVolumeMounter:      hvMounter,
+		migrationIpAddress:        migrationIpAddress,
+		memoryOverheadCalculators: memoryOverheadCalculators,
+		netConf:                   netConf,
+		passtRepairHandler:        passtRepairHandler,
+		pluginExecutor:            pluginExecutor,
+		vmiExpectations:           controller.NewUIDTrackingControllerExpectations(controller.NewControllerExpectations()),
+		migrationProxy:            migrationProxy,
 	}
 
 	_, err = vmiInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -301,10 +296,6 @@ func (c *MigrationTargetController) ackMigrationCompletion(vmi *v1.VirtualMachin
 	vmi.Status.NodeName = c.host
 	// clean the evacuation node name since have already migrated to a new node
 	vmi.Status.EvacuationNodeName = ""
-	// update the vmi migrationTransport to indicate that the next migration should use unix URI
-	// new workloads will set the migrationTransport on creation, however legacy workloads
-	// can make the switch only after the first migration
-	vmi.Status.MigrationTransport = v1.MigrationTransportUnix
 	// Update the memory overhead to reflect the target pod's overhead after migration completes
 	if vmi.Status.MigrationState.TargetMemoryOverhead != nil {
 		if vmi.Status.Memory == nil {
@@ -502,7 +493,7 @@ func (c *MigrationTargetController) updateVMI(vmi *v1.VirtualMachineInstance, ol
 		if shouldExpect {
 			c.vmiExpectations.SetExpectations(key, 1, 0)
 		}
-		_, err := c.clientset.VirtualMachineInstance(vmi.ObjectMeta.Namespace).Update(context.Background(), vmi, metav1.UpdateOptions{})
+		_, err := c.virtClient.VirtualMachineInstance(vmi.ObjectMeta.Namespace).Update(context.Background(), vmi, metav1.UpdateOptions{})
 		if err != nil {
 			if shouldExpect {
 				c.vmiExpectations.SetExpectations(key, 0, 0)
@@ -581,6 +572,16 @@ func (c *MigrationTargetController) finalCleanup(vmi *v1.VirtualMachineInstance,
 	delete(vmi.Labels, v1.MigrationTargetNodeNameLabel)
 	if !vmi.Status.MigrationState.Failed {
 		delete(vmi.Annotations, v1.CreateMigrationTarget)
+		// Clear SourceState/TargetState after a successful decentralized migration.
+		// This is intentional: IsDecentralizedMigration() keys off SyncAddress on those
+		// states, so clearing flips that to false and lets the target VMI be treated as
+		// a normal Running guest. Safe because:
+		// - finalCleanup only runs when EndTimestamp is set and Completed/Failed
+		// - source-side Halted runstrategy still sees SourceState on the source VMI
+		// - in-progress helpers (IsMigrationSourceSynchronized, target prepare waits)
+		//   are gated on Completed/CreateMigrationTarget and do not run after this path
+		vmi.Status.MigrationState.SourceState = nil
+		vmi.Status.MigrationState.TargetState = nil
 	}
 	return c.updateVMI(vmi, oldSpec, oldStatus, oldLabels, false)
 }
@@ -799,10 +800,6 @@ func (c *MigrationTargetController) syncVolumes(vmi *v1.VirtualMachineInstance) 
 	// In the case of migrated volumes, we need to replace the original volume information with the
 	// destination volume properties.
 	replaceMigratedVolumesStatus(vmi)
-	err := hostdisk.ReplacePVCByHostDisk(vmi)
-	if err != nil {
-		return err
-	}
 
 	// give containerDisks some time to become ready before throwing errors on retries
 	info := c.launcherClients.GetLauncherClientInfo(vmi)
@@ -815,8 +812,7 @@ func (c *MigrationTargetController) syncVolumes(vmi *v1.VirtualMachineInstance) 
 	}
 
 	// Mount container disks
-	err = c.containerDiskMounter.MountAndVerify(vmi)
-	if err != nil {
+	if err := c.containerDiskMounter.MountAndVerify(vmi); err != nil {
 		return err
 	}
 
@@ -834,29 +830,22 @@ func (c *MigrationTargetController) syncVolumes(vmi *v1.VirtualMachineInstance) 
 	return nil
 }
 
-func (c *MigrationTargetController) unmountVolumes(originalVMI *v1.VirtualMachineInstance) error {
-	// The VolumeStatus is used to retrieve additional information for the volume handling.
-	// For example, for filesystem PVC, the information is used to create a right size image.
+func (c *MigrationTargetController) unmountVolumes(vmi *v1.VirtualMachineInstance) error {
 	// In the case of migrated volumes, we need to replace the original volume information with the
 	// destination volume properties.
-	replaceMigratedVolumesStatus(originalVMI)
-	vmiCopy := originalVMI.DeepCopy()
-	err := hostdisk.ReplacePVCByHostDisk(vmiCopy)
-	if err != nil {
-		return err
-	}
+	replaceMigratedVolumesStatus(vmi)
 
-	if err = c.containerDiskMounter.Unmount(vmiCopy); err != nil {
+	if err := c.containerDiskMounter.Unmount(vmi); err != nil {
 		return err
 	}
 
 	// Unmount all hotplug volumes
-	if attachmentPodUID := vmiCopy.Status.MigrationState.TargetAttachmentPodUID; attachmentPodUID != "" {
-		cgroupManager, err := getCgroupManager(vmiCopy, c.host, c.hypervisorNodeInfo, c.clusterConfig.AllowEmulation())
+	if attachmentPodUID := vmi.Status.MigrationState.TargetAttachmentPodUID; attachmentPodUID != "" {
+		cgroupManager, err := getCgroupManager(vmi, c.host, c.hypervisorNodeInfo, c.clusterConfig.AllowEmulation())
 		if err != nil {
 			return err
 		}
-		if err = c.hotplugVolumeMounter.UnmountAll(vmiCopy, cgroupManager); err != nil {
+		if err := c.hotplugVolumeMounter.UnmountAll(vmi, cgroupManager); err != nil {
 			return fmt.Errorf("failed to unmount all hotplug volumes: %v", err)
 		}
 	}
@@ -1181,9 +1170,9 @@ func (c *MigrationTargetController) hotplugMemory(vmi *v1.VirtualMachineInstance
 		// and we are sure that all VMIs include the MemoryOverhead status field
 		overheadRatio := vmi.Labels[v1.MemoryHotplugOverheadRatioLabel]
 		requiredMemory = hypervisor.NewLauncherHypervisorResources(c.clusterConfig.GetHypervisor().Name).GetMemoryOverhead(vmi, runtime.GOARCH, &overheadRatio)
-		requiredMemory.Add(
-			c.netBindingPluginMemoryCalculator.Calculate(vmi, c.clusterConfig.GetNetworkBindings()),
-		)
+		for _, calc := range c.memoryOverheadCalculators {
+			requiredMemory.Add(calc.Calculate(vmi))
+		}
 	}
 
 	requiredMemory.Add(*vmi.Spec.Domain.Resources.Requests.Memory())

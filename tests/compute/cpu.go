@@ -59,16 +59,6 @@ var _ = Describe(SIG("CPU", func() {
 	})
 
 	Context("[rfe_id:2065][crit:medium][vendor:cnv-qe@redhat.com][level:component]with 3 CPU cores", Serial, func() {
-		var availableNumberOfCPUs int
-
-		BeforeEach(func() {
-			availableNumberOfCPUs = libnode.GetHighestCPUNumberAmongNodes(virtClient)
-
-			requiredNumberOfCpus := 3
-			Expect(availableNumberOfCPUs).ToNot(BeNumerically("<", requiredNumberOfCpus),
-				fmt.Sprintf("Test requires %d cpus, but only %d available!", requiredNumberOfCpus, availableNumberOfCPUs))
-		})
-
 		It("[test_id:1659]should report 3 cpu cores under guest OS", func() {
 			vmi := libvmifact.NewAlpine(
 				libvmi.WithCPUCount(3, 0, 0),
@@ -96,7 +86,7 @@ var _ = Describe(SIG("CPU", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			computeContainer := libpod.LookupComputeContainer(readyPod)
-			Expect(computeContainer.Resources.Requests.Memory().ToDec().ScaledValue(resource.Mega)).To(Equal(int64(399)))
+			Expect(computeContainer.Resources.Requests.Memory().ToDec().ScaledValue(resource.Mega)).To(Equal(int64(396)))
 		})
 
 		It("[test_id:1660]should report 3 sockets under guest OS", func() {

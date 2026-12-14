@@ -39,7 +39,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/watch"
-	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 
@@ -67,12 +66,6 @@ import (
 	notifyserver "kubevirt.io/kubevirt/pkg/virt-handler/notify-server"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
 )
-
-func parseDefaultStallDetectorFactor(value string) float64 {
-	factor, err := virtconfig.ParseFactor(value, virtconfig.StallDetectorFactorPrecision)
-	Expect(err).NotTo(HaveOccurred())
-	return factor
-}
 
 var _ = Describe("VirtualMachineInstance migration target", func() {
 	var (
@@ -137,7 +130,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		vmiShareDir := GinkgoT().TempDir()
 		ghostCacheDir := GinkgoT().TempDir()
 
-		_ = virtcache.InitializeGhostRecordCache(virtcache.NewIterableCheckpointManager(ghostCacheDir))
+		_ = virtcache.InitializeGhostRecordCache(virtcache.NewIterableCheckpointManager(ghostCacheDir, GinkgoT().TempDir()))
 
 		Expect(os.MkdirAll(filepath.Join(vmiShareDir, "var", "run", "kubevirt"), 0755)).To(Succeed())
 		Expect(os.MkdirAll(filepath.Join(vmiShareDir, "run", "kubevirt"), 0755)).To(Succeed())
@@ -161,9 +154,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 
 		virtfakeClient = kubevirtfake.NewSimpleClientset()
 		ctrl := gomock.NewController(GinkgoT())
-		k8sfakeClient := fake.NewSimpleClientset()
 		virtClient = kubecli.NewMockKubevirtClient(ctrl)
-		virtClient.EXPECT().CoreV1().Return(k8sfakeClient.CoreV1()).AnyTimes()
 		virtClient.EXPECT().VirtualMachineInstance(metav1.NamespaceDefault).Return(virtfakeClient.KubevirtV1().VirtualMachineInstances(metav1.NamespaceDefault)).AnyTimes()
 		kv := &v1.KubeVirtConfiguration{
 			DeveloperConfiguration: &v1.DeveloperConfiguration{
@@ -186,7 +177,7 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		mockIsolationDetector := isolation.NewMockPodIsolationDetector(ctrl)
 		mockIsolationDetector.EXPECT().Detect(gomock.Any()).Return(mockIsolationResult, nil).AnyTimes()
 
-		migrationProxy := migrationproxy.NewMigrationProxyManager(tlsConfig, tlsConfig, tlsConfig, config)
+		migrationProxy := migrationproxy.NewMigrationProxyManager(tlsConfig, tlsConfig, config)
 		launcherClientManager := &launcherclients.MockLauncherClientManager{
 			Initialized: true,
 		}
@@ -391,6 +382,142 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 				d.Spec.Metadata.KubeVirt.Migration.AbortStatus)))
 			Expect(vmi.Status.MigrationState.FailureReason).To(Equal(d.Spec.Metadata.KubeVirt.Migration.FailureReason))
 			testutils.ExpectEvent(recorder, v1.Migrated.String())
+		})
+	})
+
+	Context("failPostMigration", func() {
+		DescribeTable("should mark the VMI as failed",
+			func(migrationState *v1.VirtualMachineInstanceMigrationState, expectMigrationStateUpdated bool) {
+				vmi := libvmi.New(libvmistatus.WithStatus(libvmistatus.New(
+					libvmistatus.WithPhase(v1.Running),
+				)))
+				vmi.Status.MigrationState = migrationState
+
+				Expect(func() { controller.failPostMigration(vmi) }).ToNot(Panic())
+				Expect(vmi.Status.Phase).To(Equal(v1.Failed))
+
+				if !expectMigrationStateUpdated {
+					Expect(vmi.Status.MigrationState).To(BeNil())
+					return
+				}
+
+				Expect(vmi.Status.MigrationState).ToNot(BeNil())
+				Expect(vmi.Status.MigrationState.Completed).To(BeTrue())
+				Expect(vmi.Status.MigrationState.Failed).To(BeTrue())
+				Expect(vmi.Status.MigrationState.EndTimestamp).ToNot(BeNil())
+			},
+			Entry("when MigrationState is nil", nil, false),
+			Entry("when MigrationState is present", &v1.VirtualMachineInstanceMigrationState{}, true),
+		)
+
+		It("should preserve an existing EndTimestamp", func() {
+			existingEnd := metav1.NewTime(time.Now().Add(-time.Minute))
+			vmi := libvmi.New(libvmistatus.WithStatus(libvmistatus.New(
+				libvmistatus.WithPhase(v1.Running),
+				libvmistatus.WithMigrationState(v1.VirtualMachineInstanceMigrationState{
+					EndTimestamp: &existingEnd,
+				}),
+			)))
+
+			controller.failPostMigration(vmi)
+
+			Expect(vmi.Status.MigrationState.EndTimestamp).To(Equal(&existingEnd))
+			Expect(vmi.Status.MigrationState.Completed).To(BeTrue())
+			Expect(vmi.Status.MigrationState.Failed).To(BeTrue())
+		})
+	})
+
+	Context("updateStatus after domain migration", func() {
+		migratedDomain := func() *api.Domain {
+			d := api.NewMinimalDomain("testvmi")
+			d.Status.Status = api.Shutoff
+			d.Status.Reason = api.ReasonMigrated
+			return d
+		}
+
+		It("should not finalize handoff while the domain is still running", func() {
+			vmi := libvmi.New(libvmistatus.WithStatus(libvmistatus.New(
+				libvmistatus.WithPhase(v1.Running),
+				libvmistatus.WithMigrationState(v1.VirtualMachineInstanceMigrationState{
+					SourceNode: host,
+				}),
+			)))
+			originalStatus := vmi.Status.DeepCopy()
+
+			runningDomain := api.NewMinimalDomain("testvmi")
+			runningDomain.Status.Status = api.Running
+
+			Expect(controller.updateStatus(vmi, runningDomain)).To(Succeed())
+			Expect(vmi.Status).To(Equal(*originalStatus))
+		})
+
+		It("should not panic and should fail the VMI when MigrationState is nil", func() {
+			vmi := libvmi.New(libvmistatus.WithStatus(libvmistatus.New(
+				libvmistatus.WithPhase(v1.Running),
+			)))
+
+			Expect(func() {
+				Expect(controller.updateStatus(vmi, migratedDomain())).To(Succeed())
+			}).ToNot(Panic())
+
+			Expect(vmi.Status.Phase).To(Equal(v1.Failed))
+			Expect(vmi.Status.MigrationState).To(BeNil())
+			testutils.ExpectEvent(recorder, v1.Migrated.String())
+		})
+
+		It("should fail the VMI when TargetNode is empty", func() {
+			vmi := libvmi.New(libvmistatus.WithStatus(libvmistatus.New(
+				libvmistatus.WithPhase(v1.Running),
+				libvmistatus.WithMigrationState(v1.VirtualMachineInstanceMigrationState{}),
+			)))
+
+			Expect(controller.updateStatus(vmi, migratedDomain())).To(Succeed())
+
+			Expect(vmi.Status.Phase).To(Equal(v1.Failed))
+			Expect(vmi.Status.MigrationState.Completed).To(BeTrue())
+			Expect(vmi.Status.MigrationState.Failed).To(BeTrue())
+			Expect(vmi.Status.MigrationState.EndTimestamp).ToNot(BeNil())
+			testutils.ExpectEvent(recorder, v1.Migrated.String())
+		})
+
+		It("should fail the VMI when the target never detects the domain within the timeout", func() {
+			oldEnd := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+			vmi := libvmi.New(libvmistatus.WithStatus(libvmistatus.New(
+				libvmistatus.WithPhase(v1.Running),
+				libvmistatus.WithMigrationState(v1.VirtualMachineInstanceMigrationState{
+					TargetNode:   "othernode",
+					EndTimestamp: &oldEnd,
+				}),
+			)))
+
+			Expect(controller.updateStatus(vmi, migratedDomain())).To(Succeed())
+
+			Expect(vmi.Status.Phase).To(Equal(v1.Failed))
+			Expect(vmi.Status.MigrationState.Completed).To(BeTrue())
+			Expect(vmi.Status.MigrationState.Failed).To(BeTrue())
+			Expect(vmi.Status.MigrationState.EndTimestamp).To(Equal(&oldEnd))
+			testutils.ExpectEvent(recorder, v1.Migrated.String())
+		})
+
+		It("should not fail the VMI when the target has detected the domain", func() {
+			now := metav1.Now()
+			vmi := libvmi.New(libvmistatus.WithStatus(libvmistatus.New(
+				libvmistatus.WithPhase(v1.Running),
+				libvmistatus.WithMigrationState(v1.VirtualMachineInstanceMigrationState{
+					TargetNode:   "othernode",
+					EndTimestamp: &now,
+					TargetState: &v1.VirtualMachineInstanceMigrationTargetState{
+						DomainDetected:       true,
+						DomainReadyTimestamp: &now,
+					},
+				}),
+			)))
+
+			Expect(controller.updateStatus(vmi, migratedDomain())).To(Succeed())
+
+			Expect(vmi.Status.Phase).To(Equal(v1.Running))
+			Expect(vmi.Status.MigrationState.Failed).To(BeFalse())
+			Expect(vmi.Status.MigrationState.Completed).To(BeFalse())
 		})
 	})
 
@@ -627,20 +754,81 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		client.EXPECT().MigrateVirtualMachine(gomock.Any(), gomock.Any()).Do(func(_ *v1.VirtualMachineInstance, options *cmdclient.MigrationOptions) {
 			Expect(options.StallDetectorOptions).ToNot(BeNil())
 			Expect(options.StallDetectorOptions).To(Equal(&cmdclient.StallDetectorOptions{
-				StallMargin:               float64(virtconfig.DefaultStallMargin) / 100,
+				StallMargin:               virtconfig.DefaultStallMargin,
 				StallProgressTimeout:      virtconfig.DefaultStallProgressTimeout,
 				SwitchoverTimeout:         virtconfig.DefaultSwitchoverTimeout,
-				EwmaAlpha:                 parseDefaultStallDetectorFactor(virtconfig.DefaultEwmaAlpha),
-				PrecopyPossibleFactor:     parseDefaultStallDetectorFactor(virtconfig.DefaultPrecopyPossibleFactor),
-				PatienceWindowDecayFactor: parseDefaultStallDetectorFactor(virtconfig.DefaultPatienceWindowDecayFactor),
+				EwmaAlpha:                 resource.MustParse(virtconfig.DefaultEwmaAlpha),
+				PrecopyPossibleFactor:     resource.MustParse(virtconfig.DefaultPrecopyPossibleFactor),
+				PatienceWindowDecayFactor: resource.MustParse(virtconfig.DefaultPatienceWindowDecayFactor),
 				SearchLocalMinima:         virtconfig.DefaultSearchLocalMinima,
-				CompletionTimeoutFactor:   parseDefaultStallDetectorFactor(virtconfig.DefaultCompletionTimeoutFactor),
+				CompletionTimeoutFactor:   resource.MustParse(virtconfig.DefaultCompletionTimeoutFactor),
 			}))
 		}).Times(1).Return(nil)
 
 		sanityExecute()
 		testutils.ExpectEvent(recorder, VMIMigrating)
 	})
+
+	DescribeTable("should gate DowntimeTuning on MigrationDowntimeTuning feature gate", func(enableGate bool) {
+		kv := &v1.KubeVirtConfiguration{
+			DeveloperConfiguration: &v1.DeveloperConfiguration{},
+		}
+		if enableGate {
+			kv.DeveloperConfiguration.FeatureGates = []string{featuregate.MigrationDowntimeTuning}
+		}
+		controller.clusterConfig, _, _ = testutils.NewFakeClusterConfigUsingKVConfig(kv)
+
+		vmi := api2.NewMinimalVMI("testvmi")
+		vmi.UID = vmiTestUUID
+		vmi.ObjectMeta.ResourceVersion = "1"
+		vmi.Status.Phase = v1.Running
+		vmi.Labels = map[string]string{v1.MigrationTargetNodeNameLabel: "othernode"}
+		vmi.Status.NodeName = host
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+			TargetNode:                     "othernode",
+			TargetNodeAddress:              "127.0.0.1:12345",
+			SourceNode:                     host,
+			MigrationUID:                   "123",
+			TargetDirectMigrationNodePorts: map[string]int{"49152": 12132},
+			VMIMConfigurationOptions: &v1.VMIMConfigurationOptions{
+				BandwidthPerMigration:   pointer.P(resource.MustParse("0Mi")),
+				ProgressTimeout:         pointer.P(int64(150)),
+				CompletionTimeoutPerGiB: pointer.P(int64(150)),
+				UnsafeMigrationOverride: pointer.P(false),
+				AllowAutoConverge:       pointer.P(false),
+				AllowPostCopy:           pointer.P(false),
+				ExperimentalMigrationOptions: &v1.ExperimentalMigrationOptions{
+					DowntimeTuning: &v1.DowntimeTuningOptions{
+						InitialMs: pointer.P(int64(10)),
+						Steps:     pointer.P(int32(5)),
+					},
+				},
+			},
+		}
+		vmi.Status.Conditions = []v1.VirtualMachineInstanceCondition{
+			{Type: v1.VirtualMachineInstanceIsMigratable, Status: k8sv1.ConditionTrue},
+		}
+		vmi = addActivePods(vmi, podTestUUID, host)
+
+		domain := api.NewMinimalDomainWithUUID("testvmi", vmiTestUUID)
+		domain.Status.Status = api.Running
+		addVMI(vmi, domain)
+
+		client.EXPECT().MigrateVirtualMachine(gomock.Any(), gomock.Any()).Do(func(_ *v1.VirtualMachineInstance, options *cmdclient.MigrationOptions) {
+			if enableGate {
+				Expect(options.DowntimeTuning).ToNot(BeNil())
+				Expect(options.DowntimeTuning.InitialMs).To(HaveValue(BeEquivalentTo(10)))
+			} else {
+				Expect(options.DowntimeTuning).To(BeNil())
+			}
+		}).Times(1).Return(nil)
+
+		sanityExecute()
+		testutils.ExpectEvent(recorder, VMIMigrating)
+	},
+		Entry("passes DowntimeTuning when gate is enabled", true),
+		Entry("drops DowntimeTuning when gate is disabled", false),
+	)
 
 	It("should migrate vmi once target address is known", func() {
 		vmi := api2.NewMinimalVMI("testvmi")
@@ -689,6 +877,168 @@ var _ = Describe("VirtualMachineInstance migration target", func() {
 		updatedVMI, err := virtfakeClient.KubevirtV1().VirtualMachineInstances(metav1.NamespaceDefault).Get(context.TODO(), vmi.Name, metav1.GetOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(updatedVMI.Status.Interfaces[0].InterfaceName).To(Equal(testIfaceName))
+	})
+
+	Context("decentralized migration completion", func() {
+		It("marks the source VMI Succeeded when both SyncAddresses are set after domain migration", func() {
+			syncAddress := "10.0.0.1:9185"
+			now := metav1.Now()
+			vmi := api2.NewMinimalVMI("testvmi")
+			vmi.UID = vmiTestUUID
+			vmi.Status.Phase = v1.Running
+			vmi.Status.NodeName = host
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				TargetNode:   "othernode",
+				SourceNode:   host,
+				Completed:    true,
+				EndTimestamp: &now,
+				SourceState: &v1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						Node:         host,
+						SyncAddress:  &syncAddress,
+						MigrationUID: "source-migration-uid",
+					},
+				},
+				TargetState: &v1.VirtualMachineInstanceMigrationTargetState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						Node:         "othernode",
+						SyncAddress:  &syncAddress,
+						MigrationUID: "target-migration-uid",
+					},
+					DomainDetected:       true,
+					DomainReadyTimestamp: &now,
+				},
+			}
+
+			Expect(vmi.IsDecentralizedMigration()).To(BeTrue(),
+				"fully synced decentralized migrations must still be recognized when both SyncAddresses are set")
+
+			domain := api.NewMinimalDomainWithUUID("testvmi", vmiTestUUID)
+			domain.Status.Status = api.Shutoff
+			domain.Status.Reason = api.ReasonMigrated
+
+			Expect(controller.updateStatus(vmi, domain)).To(Succeed())
+			Expect(vmi.Status.Phase).To(Equal(v1.Succeeded))
+		})
+
+		It("sets Completed and Succeeded when EndTimestamp arrives without Completed", func() {
+			// Target ackMigrationCompletion publishes EndTimestamp before
+			// finalizeMigration sets Completed; sync can deliver that partial
+			// state to the source.
+			syncAddress := "10.0.0.1:9185"
+			now := metav1.Now()
+			vmi := api2.NewMinimalVMI("testvmi")
+			vmi.UID = vmiTestUUID
+			vmi.Status.Phase = v1.Running
+			vmi.Status.NodeName = host
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				TargetNode:   "othernode",
+				SourceNode:   host,
+				Completed:    false,
+				EndTimestamp: &now,
+				SourceState: &v1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						Node:         host,
+						SyncAddress:  &syncAddress,
+						MigrationUID: "source-migration-uid",
+					},
+				},
+				TargetState: &v1.VirtualMachineInstanceMigrationTargetState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						Node:         "othernode",
+						SyncAddress:  &syncAddress,
+						MigrationUID: "target-migration-uid",
+					},
+					DomainDetected:       true,
+					DomainReadyTimestamp: &now,
+				},
+			}
+
+			domain := api.NewMinimalDomainWithUUID("testvmi", vmiTestUUID)
+			domain.Status.Status = api.Shutoff
+			domain.Status.Reason = api.ReasonMigrated
+
+			Expect(controller.updateStatus(vmi, domain)).To(Succeed())
+			Expect(vmi.Status.MigrationState.Completed).To(BeTrue())
+			Expect(vmi.Status.Phase).To(Equal(v1.Succeeded))
+		})
+
+		It("does not mark Succeeded when EndTimestamp is present but Failed", func() {
+			syncAddress := "10.0.0.1:9185"
+			now := metav1.Now()
+			vmi := api2.NewMinimalVMI("testvmi")
+			vmi.UID = vmiTestUUID
+			vmi.Status.Phase = v1.Running
+			vmi.Status.NodeName = host
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				TargetNode:   "othernode",
+				SourceNode:   host,
+				Completed:    true,
+				Failed:       true,
+				EndTimestamp: &now,
+				SourceState: &v1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						Node:         host,
+						SyncAddress:  &syncAddress,
+						MigrationUID: "source-migration-uid",
+					},
+				},
+				TargetState: &v1.VirtualMachineInstanceMigrationTargetState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						Node:         "othernode",
+						SyncAddress:  &syncAddress,
+						MigrationUID: "target-migration-uid",
+					},
+					DomainDetected:       true,
+					DomainReadyTimestamp: &now,
+				},
+			}
+
+			domain := api.NewMinimalDomainWithUUID("testvmi", vmiTestUUID)
+			domain.Status.Status = api.Shutoff
+			domain.Status.Reason = api.ReasonMigrated
+
+			Expect(controller.updateStatus(vmi, domain)).To(Succeed())
+			Expect(vmi.Status.Phase).ToNot(Equal(v1.Succeeded))
+			Expect(vmi.Status.MigrationState.Failed).To(BeTrue())
+		})
+	})
+})
+
+var _ = Describe("IsDecentralizedMigration", func() {
+	DescribeTable("detects decentralized migrations for the full sync lifetime",
+		func(sourceSync, targetSync *string, expected bool) {
+			vmi := api2.NewMinimalVMI("testvmi")
+			vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+				SourceState: &v1.VirtualMachineInstanceMigrationSourceState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						SyncAddress: sourceSync,
+					},
+				},
+				TargetState: &v1.VirtualMachineInstanceMigrationTargetState{
+					VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+						SyncAddress: targetSync,
+					},
+				},
+			}
+			Expect(vmi.IsDecentralizedMigration()).To(Equal(expected))
+		},
+		Entry("source-only SyncAddress (pre-sync source)", pointer.P("10.0.0.1:9185"), nil, true),
+		Entry("target-only SyncAddress (pre-sync target)", nil, pointer.P("10.0.0.2:9185"), true),
+		Entry("both SyncAddresses set (post-sync)", pointer.P("10.0.0.1:9185"), pointer.P("10.0.0.1:9185"), true),
+		Entry("neither SyncAddress set", nil, nil, false),
+	)
+
+	It("is false when SourceState or TargetState is missing", func() {
+		vmi := api2.NewMinimalVMI("testvmi")
+		vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{
+			TargetState: &v1.VirtualMachineInstanceMigrationTargetState{
+				VirtualMachineInstanceCommonMigrationState: v1.VirtualMachineInstanceCommonMigrationState{
+					SyncAddress: pointer.P("10.0.0.1:9185"),
+				},
+			},
+		}
+		Expect(vmi.IsDecentralizedMigration()).To(BeFalse())
 	})
 })
 
