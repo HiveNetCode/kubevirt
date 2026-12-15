@@ -3132,9 +3132,6 @@ var _ = Describe("Manager", func() {
 			By("PrepareMigrationTarget safepath requires an absolute, existing directory")
 			testVirtShareDir = GinkgoT().TempDir()
 
-			By("PrepareMigrationTarget safepath requires an absolute, existing directory")
-			testVirtShareDir = GinkgoT().TempDir()
-
 			manager, _ := newLibvirtDomainManagerDefault()
 			Expect(manager.PrepareMigrationTarget(vmi, true, &cmdv1.VirtualMachineOptions{})).To(Succeed())
 		})

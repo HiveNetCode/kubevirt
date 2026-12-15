@@ -517,7 +517,6 @@ var _ = Describe("Template", func() {
 					},
 				))
 			})
-
 		})
 
 		It("should not set seccomp profile by default", func() {
@@ -6636,8 +6635,6 @@ var _ = Describe("Template", func() {
 		)
 	})
 
-	Context("FirmwareAutoSelection feature gate", func() {
-	})
 })
 
 func networkInfoAnnotVolume() k8sv1.Volume {

@@ -2,12 +2,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "go_default_library",
-<<<<<<<< HEAD:staging/src/kubevirt.io/api/plugin/BUILD.bazel
-    srcs = ["register.go"],
-    importpath = "kubevirt.io/api/plugin",
-========
     srcs = ["constants.go"],
     importpath = "kubevirt.io/kubevirt/pkg/vsock",
->>>>>>>> upstream/release-1.10:pkg/vsock/BUILD.bazel
     visibility = ["//visibility:public"],
 )

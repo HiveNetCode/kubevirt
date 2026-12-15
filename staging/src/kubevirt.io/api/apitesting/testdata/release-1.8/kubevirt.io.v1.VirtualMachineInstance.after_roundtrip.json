@@ -1174,14 +1174,7 @@
         "checkpointName": "checkpointNameValue",
         "volumes": [
           {
-<<<<<<<< HEAD:staging/src/kubevirt.io/api/apitesting/testdata/release-1.8/kubevirt.io.v1.VirtualMachineInstance.json
-            "volumeName": "volumeNameValue",
-            "diskTarget": "diskTargetValue",
-            "dataEndpoint": "dataEndpointValue",
-            "mapEndpoint": "mapEndpointValue"
-========
             "volumeName": "volumeNameValue"
->>>>>>>> upstream/release-1.10:staging/src/kubevirt.io/api/apitesting/testdata/release-1.8/kubevirt.io.v1.VirtualMachineInstance.after_roundtrip.json
           }
         ]
       }

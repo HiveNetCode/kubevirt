@@ -886,7 +886,7 @@ type IOMMUDriver struct {
 	Accel    string `xml:"accel,attr,omitempty"`
 	ATS      string `xml:"ats,attr,omitempty"`
 	RIL      string `xml:"ril,attr,omitempty"`
-SSIDSize string `xml:"ssidsize,attr,omitempty"`
+	SSIDSize string `xml:"ssidsize,attr,omitempty"`
 	OAS      string `xml:"oas,attr,omitempty"`
 	// x86 intel-iommu attributes (model='intel'). CachingMode "on" is
 	// required for VFIO device assignment: QEMU refuses to boot a VFIO

@@ -520,18 +520,4 @@ var _ = Describe("Virt remote commands", func() {
 			Expect(err).To(MatchError(ContainSubstring("no compatible version found")), "Should have returned error about incompatible versions")
 		})
 	})
-	Describe("Version mismatch", func() {
-		It("Should report error when server version mismatches", func() {
-			infoClient := info.NewMockCmdInfoClient(gomock.NewController(GinkgoT()))
-
-			fakeResponse := info.CmdInfoResponse{
-				SupportedCmdVersions: []uint32{42},
-			}
-			infoClient.EXPECT().Info(gomock.Any(), gomock.Any()).Return(&fakeResponse, nil)
-
-			By("Initializing the notifier")
-			_, err := newClientWithInfoClient(infoClient, nil)
-			Expect(err).To(MatchError(ContainSubstring("no compatible version found")), "Should have returned error about incompatible versions")
-		})
-	})
 })

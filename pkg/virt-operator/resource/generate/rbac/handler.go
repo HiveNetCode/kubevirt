@@ -168,17 +168,6 @@ func newHandlerClusterRole() *rbacv1.ClusterRole {
 					"get", "list", "watch",
 				},
 			},
-			{
-				APIGroups: []string{
-					plugin.GroupName,
-				},
-				Resources: []string{
-					"plugins",
-				},
-				Verbs: []string{
-					"get", "list", "watch",
-				},
-			},
 		},
 	}
 }
