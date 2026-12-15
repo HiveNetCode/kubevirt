@@ -87,10 +87,16 @@ goveralls:
 coverage-report:
 	hack/dockerized "CI=${CI} WHAT=${WHAT} ./hack/bazel-coverage-report.sh"
 
-go-test: go-build
-	SYNC_OUT=false KUBEVIRT_NO_BAZEL=true hack/dockerized "export KUBEVIRT_GO_BUILD_TAGS=${KUBEVIRT_GO_BUILD_TAGS} && ./hack/build-go.sh test ${WHAT}"
+go-test:
+	SYNC_OUT=false KUBEVIRT_NO_BAZEL=true hack/dockerized "./hack/go-test-cache.sh restore; export KUBEVIRT_GO_BUILD_TAGS=${KUBEVIRT_GO_BUILD_TAGS} && ./hack/build-go.sh test ${WHAT}"
+
+go-test-cache-save:
+	SYNC_OUT=false KUBEVIRT_NO_BAZEL=true hack/dockerized "export KUBEVIRT_GO_BUILD_TAGS=${KUBEVIRT_GO_BUILD_TAGS} && ./hack/build-go.sh test ${WHAT} && ./hack/go-test-cache.sh save"
 
 test: bazel-test
+
+test-integration:
+	hack/dockerized "go test -race ./tests/integration/... -count=1 -v"
 
 fuzz:
 	hack/dockerized "./hack/fuzz.sh"
@@ -101,7 +107,7 @@ integ-test:
 functest: build-functests
 	hack/functests.sh
 
-dump: bazel-build
+dump:
 	hack/dump.sh
 
 functest-image-build: manifests build-functests
@@ -153,7 +159,6 @@ rpm-deps-cs10:
 rpm-deps-all:
 	$(MAKE) rpm-deps-cs9
 	$(MAKE) rpm-deps-cs10
-	hack/rpm-deps-aliases.sh
 
 bump-images:
 	hack/dockerized "./hack/rpm-deps.sh && ./hack/bump-distroless.sh"
@@ -239,6 +244,7 @@ lint:
 	hack/dockerized "hack/golangci-lint.sh"
 	hack/dockerized "monitoringlinter ./pkg/..."
 	hack/dockerized "hack/license-header-check.sh"
+	hack/dockerized "hack/go-fix.sh --diff"
 
 lint-metrics:
 	hack/dockerized "./hack/prom-metric-linter/metrics_collector.sh > metrics.json"
@@ -247,6 +253,9 @@ lint-metrics:
 
 gofumpt:
 	./hack/dockerized "hack/gofumpt.sh"
+
+gofix:
+	./hack/dockerized "hack/go-fix.sh"
 
 update-generated-api-testdata:
 	./hack/update-generated-api-testdata.sh
@@ -261,11 +270,15 @@ vmlog-checker:
 	@echo "Built successfully: tools/vmlog-checker/vmlog-checker"
 	@echo "Usage: ./tools/vmlog-checker/vmlog-checker --log <file> [options]"
 
+rpm-mirror-checker:
+	hack/dockerized "go run ./hack/rpm-mirror-checker/rpm-mirror-checker.go"
+
 .PHONY: \
 	build-verify \
 	conformance \
 	go-build \
 	go-test \
+	go-test-cache-save \
 	go-all \
 	bazel-generate \
 	bazel-build \
@@ -304,4 +317,6 @@ vmlog-checker:
 	rpm-deps-all \
 	feature-gate-report \
 	vmlog-checker \
+	test-integration \
+	rpm-mirror-checker \
 	$(NULL)

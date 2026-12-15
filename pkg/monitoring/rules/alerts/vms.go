@@ -38,13 +38,37 @@ import (
 const excludedFilesystemTypesRegex = "(?i)CDFS|iso9660|udf|squashfs|cramfs|tmpfs|devtmpfs|proc|sysfs|selinuxfs|securityfs|pstore|debugfs|" +
 	"tracefs|configfs|binfmt_misc|bpf|devpts|mqueue|nsfs|rpc_pipefs|ramfs|rootfs|overlay|cgroup.*|fuse\\\\..*|fusectl"
 
+// guestFilesystemUsagePercentExpr is used/capacity * 100 for guest filesystems that
+// represent real, writable capacity (excludes optical/pseudo filesystems and Windows
+// "System Reserved").
+var guestFilesystemUsagePercentExpr = fmt.Sprintf(
+	"(kubevirt_vmi_filesystem_used_bytes{%[1]s} / kubevirt_vmi_filesystem_capacity_bytes{%[1]s})*100",
+	fmt.Sprintf(
+		"namespace!='',file_system_type!~'%s',mount_point!='System Reserved'",
+		excludedFilesystemTypesRegex,
+	),
+)
+
+// withVMLabel wraps a PromQL expression with label_replace to add a "vm"
+// typed resource label derived from the "name" label. This enables the
+// monitoring-plugin to navigate from alerts to the VM resource page.
+func withVMLabel(expr string) string {
+	return withVMLabelFrom(expr, "name")
+}
+
+// withVMLabelFrom is like withVMLabel but copies from sourceLabel instead of
+// "name" (e.g. KubeVirtVMIExcessiveMigrations exposes "vmi").
+func withVMLabelFrom(expr, sourceLabel string) string {
+	return fmt.Sprintf(`label_replace(%s, "vm", "$1", %q, "(.+)")`, expr, sourceLabel)
+}
+
 var vmsAlerts = []promv1.Rule{
 	{
 		Alert: "VMCannotBeEvicted",
-		Expr: intstr.FromString(
+		Expr: intstr.FromString(withVMLabel(
 			"kubevirt_vmi_non_evictable * on(name, namespace) group_left() " +
 				"topk by(name, namespace) (1, kubevirt_vmi_info{phase='running'}) == 1",
-		),
+		)),
 		For: ptr.To(promv1.Duration("1m")),
 		Annotations: map[string]string{
 			descriptionAnnotationKey: "Eviction policy for VirtualMachine {{ $labels.name }} in namespace {{ $labels.namespace }} " +
@@ -58,9 +82,10 @@ var vmsAlerts = []promv1.Rule{
 	},
 	{
 		Alert: "KubeVirtVMIExcessiveMigrations",
-		Expr: intstr.FromString(
+		Expr: intstr.FromString(withVMLabelFrom(
 			"sum by (vmi, namespace) (topk by (vmi, namespace, vmim) (1, max_over_time(kubevirt_vmi_migration_succeeded[1d]))) >= 12",
-		),
+			"vmi",
+		)),
 		Annotations: map[string]string{
 			descriptionAnnotationKey: "VirtualMachineInstance {{ $labels.vmi }} in namespace {{ $labels.namespace }} has been migrated more " +
 				"than 12 times during the last 24 hours",
@@ -73,7 +98,7 @@ var vmsAlerts = []promv1.Rule{
 	},
 	{
 		Alert: "OutdatedVirtualMachineInstanceWorkloads",
-		Expr:  intstr.FromString("kubevirt_vmi_number_of_outdated != 0"),
+		Expr:  intstr.FromString("kubevirt_vmi_number_of_outdated{namespace!=''} != 0"),
 		For:   ptr.To(promv1.Duration("24h")),
 		Annotations: map[string]string{
 			summaryAnnotationKey: "Some running VMIs are still active in outdated pods after KubeVirt control plane update has completed.",
@@ -85,7 +110,7 @@ var vmsAlerts = []promv1.Rule{
 	},
 	{
 		Alert: "GuestVCPUQueueHighWarning",
-		Expr:  intstr.FromString("vmi:kubevirt_vmi_guest_queue_length:sum > 10"),
+		Expr:  intstr.FromString(withVMLabel("vmi:kubevirt_vmi_guest_queue_length:sum{namespace!=''} > 10")),
 		Annotations: map[string]string{
 			descriptionAnnotationKey: "VirtualMachineInstance {{ $labels.name }} CPU queue length > 10",
 			summaryAnnotationKey:     "Guest vCPU Queue within collection cycle > 10",
@@ -97,7 +122,7 @@ var vmsAlerts = []promv1.Rule{
 	},
 	{
 		Alert: "GuestVCPUQueueHighCritical",
-		Expr:  intstr.FromString("vmi:kubevirt_vmi_guest_queue_length:sum > 20"),
+		Expr:  intstr.FromString(withVMLabel("vmi:kubevirt_vmi_guest_queue_length:sum{namespace!=''} > 20")),
 		Annotations: map[string]string{
 			descriptionAnnotationKey: "VirtualMachineInstance {{ $labels.name }} CPU queue length > 20",
 			summaryAnnotationKey:     "Guest vCPU Queue within collection cycle > 20",
@@ -109,11 +134,11 @@ var vmsAlerts = []promv1.Rule{
 	},
 	{
 		Alert: "VirtualMachineStuckInUnhealthyState",
-		Expr: intstr.FromString(
+		Expr: intstr.FromString(withVMLabel(
 			"sum by (name, namespace, status)(kubevirt_vm_info{status='provisioning'}==1 or kubevirt_vm_info{status='starting'} == 1 " +
 				"or kubevirt_vm_info{status='terminating'} == 1 or kubevirt_vm_info{status_group='error'} == 1) " +
 				"unless on(name, namespace) kubevirt_vmi_info",
-		),
+		)),
 		For: ptr.To(promv1.Duration("10m")),
 		Annotations: map[string]string{
 			summaryAnnotationKey: "Virtual machine in {{ $labels.status }} state for more than 10 minutes",
@@ -127,13 +152,13 @@ var vmsAlerts = []promv1.Rule{
 	},
 	{
 		Alert: "VirtualMachineStuckOnNode",
-		Expr: intstr.FromString(
+		Expr: intstr.FromString(withVMLabel(
 			"sum by (name, namespace, status, node)((kubevirt_vm_info{status='starting'} == 1 " +
 				"or kubevirt_vm_info{status='stopping'} == 1 or kubevirt_vm_info{status='terminating'} == 1 " +
 				"or (kubevirt_vm_info{status_group='error'} == 1 " +
 				"and on(name, namespace) kubevirt_vmi_info{phase=~'scheduled|running'}) ) " +
 				"* on(name, namespace) group_left(node) topk by(name, namespace) (1, kubevirt_vmi_info{phase=~'scheduled|running'}))",
-		),
+		)),
 		For: ptr.To(promv1.Duration("5m")),
 		Annotations: map[string]string{
 			summaryAnnotationKey: "Virtual machine stuck in unhealthy state for more than 5 minutes",
@@ -151,8 +176,9 @@ var vmsAlerts = []promv1.Rule{
 		Expr: intstr.FromString("((" +
 			"(vmi:kubevirt_vmi_memory_headroom_ratio:sum < 0.05) and (vmi:kubevirt_vmi_pgmajfaults:rate5m > 5 " +
 			"or (vmi:kubevirt_vmi_swap_traffic_bytes:rate5m > 1048576)) and (vmi:kubevirt_vmi_memory_available_bytes:sum > 0)) " +
-			"* on(name, namespace) group_left(vm)" +
-			"label_replace(label_replace(kubevirt_vmi_info{phase='running'}, 'vm', '$1', 'name', '(.+)'), 'name', '$1', 'vmi_pod', '(.+)'" +
+			"* on(name, namespace) group_left(vm) " +
+			"topk by(name, namespace) (1, " +
+			"label_replace(label_replace(kubevirt_vmi_info{phase='running'}, 'vm', '$1', 'name', '(.+)'), 'name', '$1', 'vmi_pod', '(.+)')" +
 			"))",
 		),
 		For: ptr.To(promv1.Duration("5m")),
@@ -168,12 +194,8 @@ var vmsAlerts = []promv1.Rule{
 	},
 	{
 		Alert: "GuestFilesystemAlmostOutOfSpace",
-		Expr: intstr.FromString(fmt.Sprintf(
-			"(kubevirt_vmi_filesystem_used_bytes{file_system_type!~'%s',mount_point!='System Reserved'} / "+
-				"kubevirt_vmi_filesystem_capacity_bytes{file_system_type!~'%s',mount_point!='System Reserved'})*100 >= 85 < 95",
-			excludedFilesystemTypesRegex, excludedFilesystemTypesRegex,
-		)),
-		For: ptr.To(promv1.Duration("10m")),
+		Expr:  intstr.FromString(withVMLabel(guestFilesystemUsagePercentExpr + " >= 85 < 95")),
+		For:   ptr.To(promv1.Duration("10m")),
 		Annotations: map[string]string{
 			summaryAnnotationKey: "Guest filesystem is running out of space",
 			descriptionAnnotationKey: "VirtualMachineInstance {{ $labels.name }} in namespace {{ $labels.namespace }} has " +
@@ -186,11 +208,7 @@ var vmsAlerts = []promv1.Rule{
 	},
 	{
 		Alert: "GuestFilesystemAlmostOutOfSpace",
-		Expr: intstr.FromString(fmt.Sprintf(
-			"(kubevirt_vmi_filesystem_used_bytes{file_system_type!~'%s',mount_point!='System Reserved'} / "+
-				"kubevirt_vmi_filesystem_capacity_bytes{file_system_type!~'%s',mount_point!='System Reserved'})*100 >= 95",
-			excludedFilesystemTypesRegex, excludedFilesystemTypesRegex,
-		)),
+		Expr:  intstr.FromString(withVMLabel(guestFilesystemUsagePercentExpr + " >= 95")),
 		Annotations: map[string]string{
 			summaryAnnotationKey: "Guest filesystem is critically low on space",
 			descriptionAnnotationKey: "VirtualMachineInstance {{ $labels.name }} in namespace {{ $labels.namespace }} has " +
@@ -208,7 +226,8 @@ var vmsAlerts = []promv1.Rule{
 				"(vmi:kubevirt_vmi_memory_headroom_ratio:sum < 0.03) and (vmi:kubevirt_vmi_swap_traffic_bytes:rate30m < 2048) " +
 				"and (vmi:kubevirt_vmi_pgmajfaults:rate30m < 1) and (vmi:kubevirt_vmi_memory_available_bytes:sum > 0)) " +
 				"* on(name, namespace) group_left(vm) " +
-				"label_replace(label_replace(kubevirt_vmi_info{phase='running'}, 'vm', '$1', 'name', '(.+)'), 'name', '$1', 'vmi_pod', '(.+)')" +
+				"topk by(name, namespace) (1, " +
+				"label_replace(label_replace(kubevirt_vmi_info{phase='running'}, 'vm', '$1', 'name', '(.+)'), 'name', '$1', 'vmi_pod', '(.+)'))" +
 				")",
 		),
 		For: ptr.To(promv1.Duration("30m")),
@@ -224,7 +243,7 @@ var vmsAlerts = []promv1.Rule{
 	},
 	{
 		Alert: "VMNonRecoverableOSPanic",
-		Expr: intstr.FromString(`
+		Expr: intstr.FromString(withVMLabel(`
 			floor(
 				(
 					sum by (namespace, name) (kubevirt_vmi_guest_os_panic_total)
@@ -234,7 +253,7 @@ var vmsAlerts = []promv1.Rule{
 				or
 				sum by (namespace, name) (increase(kubevirt_vmi_guest_os_panic_total[24h]))
 			) > 5
-		`),
+		`)),
 		For: ptr.To(promv1.Duration("1m")),
 		Annotations: map[string]string{
 			summaryAnnotationKey:     "VM {{ $labels.name }} in namespace {{ $labels.namespace }} experienced a non-recoverable guest OS panic",

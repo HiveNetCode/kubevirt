@@ -41,7 +41,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 
-	backupv1 "kubevirt.io/api/backup/v1alpha1"
+	backupv1 "kubevirt.io/api/backup/v1beta1"
 	v1 "kubevirt.io/api/core/v1"
 	exportv1 "kubevirt.io/api/export/v1"
 	"kubevirt.io/client-go/kubecli"
@@ -139,6 +139,9 @@ var _ = Describe("Backup Controller", func() {
 				Namespace: testNamespace,
 			},
 			Spec: v1.VirtualMachineInstanceSpec{
+				Domain: v1.DomainSpec{Devices: v1.Devices{Disks: []v1.Disk{
+					{Name: "disk0", DiskDevice: v1.DiskDevice{Disk: &v1.DiskTarget{}}},
+				}}},
 				Volumes: []v1.Volume{
 					{
 						Name: "disk0",
@@ -242,9 +245,9 @@ var _ = Describe("Backup Controller", func() {
 	addBackup := func(backup *backupv1.VirtualMachineBackup) {
 		backupSource.Add(backup)
 		backupInformer.GetStore().Add(backup)
-		_, err := kubevirtClient.BackupV1alpha1().VirtualMachineBackups(backup.Namespace).Get(context.Background(), backup.Name, metav1.GetOptions{})
+		_, err := kubevirtClient.BackupV1beta1().VirtualMachineBackups(backup.Namespace).Get(context.Background(), backup.Name, metav1.GetOptions{})
 		if err != nil {
-			_, err = kubevirtClient.BackupV1alpha1().VirtualMachineBackups(backup.Namespace).Create(context.Background(), backup, metav1.CreateOptions{})
+			_, err = kubevirtClient.BackupV1beta1().VirtualMachineBackups(backup.Namespace).Create(context.Background(), backup, metav1.CreateOptions{})
 			Expect(err).ToNot(HaveOccurred())
 		}
 		key := types.NamespacedName{Namespace: backup.Namespace, Name: backup.Name}.String()
@@ -324,6 +327,9 @@ var _ = Describe("Backup Controller", func() {
 		recorder = record.NewFakeRecorder(100)
 		recorder.IncludeObject = true
 
+		clusterConfig, _, _ := testutils.NewFakeClusterConfigUsingKVConfig(&v1.KubeVirtConfiguration{})
+		podInformer, _ := testutils.NewFakeInformerFor(&corev1.Pod{})
+
 		controller = &VMBackupController{
 			client:                virtClient,
 			backupInformer:        backupInformer,
@@ -332,6 +338,8 @@ var _ = Describe("Backup Controller", func() {
 			vmiStore:              vmiInformer.GetStore(),
 			pvcStore:              pvcInformer.GetStore(),
 			vmExportStore:         vmExportInformer.GetStore(),
+			podIndexer:            podInformer.GetIndexer(),
+			clusterConfig:         clusterConfig,
 			recorder:              recorder,
 			backupQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
 				workqueue.DefaultTypedControllerRateLimiter[string](),
@@ -350,7 +358,7 @@ var _ = Describe("Backup Controller", func() {
 
 		kubevirtClient = kubevirtfake.NewSimpleClientset()
 		virtClient.EXPECT().VirtualMachineBackup(testNamespace).
-			Return(kubevirtClient.BackupV1alpha1().VirtualMachineBackups(testNamespace)).AnyTimes()
+			Return(kubevirtClient.BackupV1beta1().VirtualMachineBackups(testNamespace)).AnyTimes()
 		virtClient.EXPECT().VirtualMachineExport(testNamespace).
 			Return(kubevirtClient.ExportV1().VirtualMachineExports(testNamespace)).AnyTimes()
 
@@ -371,10 +379,11 @@ var _ = Describe("Backup Controller", func() {
 
 		It("should get source name from backupTracker when source kind is VirtualMachineBackupTracker", func() {
 			backupTracker := createBackupTracker(backupTrackerName, vmName, "")
+			backupTracker.Finalizers = []string{backupv1.VirtualMachineBackupTrackerFinalizer}
 			controller.backupTrackerInformer.GetStore().Add(backupTracker)
 
 			backup := createBackupWithTracker(backupName, vmName, pvcName)
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 
 			vm := createVM(vmName)
 			controller.vmStore.Add(vm)
@@ -398,7 +407,7 @@ var _ = Describe("Backup Controller", func() {
 			backupCopy, err := syncBackup(backup)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(meta.IsStatusConditionTrue(backupCopy.Status.Conditions, string(backupv1.ConditionProgressing))).To(BeTrue())
-			Expect(backupCopy.Status.Type).To(Equal(backupv1.Full))
+			Expect(backupCopy.Status.StartTimestamp).ToNot(BeNil())
 		})
 	})
 
@@ -429,9 +438,11 @@ var _ = Describe("Backup Controller", func() {
 		Expect(statusUpdated).To(BeTrue())
 	})
 
-	It("should wait when backupTracker needs checkpoint redefinition", func() {
+	It("should wait when backupTracker is being deleted", func() {
 		backupTracker := createBackupTracker(backupTrackerName, vmName, "existing-checkpoint")
-		backupTracker.Status.CheckpointRedefinitionRequired = pointer.P(true)
+		now := metav1.Now()
+		backupTracker.DeletionTimestamp = &now
+		backupTracker.Finalizers = []string{backupv1.VirtualMachineBackupTrackerFinalizer}
 		controller.backupTrackerInformer.GetStore().Add(backupTracker)
 
 		backup := createBackupWithTracker(backupName, vmName, pvcName)
@@ -456,7 +467,7 @@ var _ = Describe("Backup Controller", func() {
 			Expect(cond).NotTo(BeNil())
 			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
 			Expect(cond.Reason).To(Equal(backupv1.ReasonInitializing))
-			Expect(cond.Message).To(ContainSubstring(fmt.Sprintf(trackerCheckpointRedefinitionPending, backupTrackerName)))
+			Expect(cond.Message).To(ContainSubstring(fmt.Sprintf(trackerDeletingMsg, backupTrackerName)))
 			return true, updateObj, nil
 		})
 
@@ -638,7 +649,7 @@ var _ = Describe("Backup Controller", func() {
 
 			It("should proceed when VMI migration has completed", func() {
 				backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-				backup.Finalizers = []string{vmBackupFinalizer}
+				backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 				vm := createVM(vmName)
 				controller.vmStore.Add(vm)
 				vmi := createVMIWithPVCAttached()
@@ -680,13 +691,13 @@ var _ = Describe("Backup Controller", func() {
 				patched = true
 
 				updatedBackup := backup.DeepCopy()
-				updatedBackup.Finalizers = []string{vmBackupFinalizer}
+				updatedBackup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 				return true, updatedBackup, nil
 			})
 
 			Expect(controller.addBackupFinalizer(backup)).To(Succeed())
 			Expect(patched).To(BeTrue())
-			Expect(backup.Finalizers).To(ContainElement(vmBackupFinalizer))
+			Expect(backup.Finalizers).To(ContainElement(backupv1.VirtualMachineBackupFinalizer))
 		})
 
 		It("should preserve status when patch response has no status", func() {
@@ -701,7 +712,7 @@ var _ = Describe("Backup Controller", func() {
 
 			kubevirtClient.Fake.PrependReactor("patch", "virtualmachinebackups", func(action testing.Action) (handled bool, obj runtime.Object, err error) {
 				updatedBackup := backup.DeepCopy()
-				updatedBackup.Finalizers = []string{vmBackupFinalizer}
+				updatedBackup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 				updatedBackup.Status = nil
 				return true, updatedBackup, nil
 			})
@@ -713,7 +724,7 @@ var _ = Describe("Backup Controller", func() {
 
 		It("should not re-add finalizer if already present", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 
 			kubevirtClient.Fake.PrependReactor("patch", "virtualmachinebackups", func(action testing.Action) (handled bool, obj runtime.Object, err error) {
 				Fail("Should not patch when finalizer already exists")
@@ -721,13 +732,13 @@ var _ = Describe("Backup Controller", func() {
 			})
 
 			Expect(controller.addBackupFinalizer(backup)).To(Succeed())
-			Expect(backup.Finalizers).To(ContainElement(vmBackupFinalizer))
+			Expect(backup.Finalizers).To(ContainElement(backupv1.VirtualMachineBackupFinalizer))
 		})
 	})
 
 	It("should do nothing when backup already done", func() {
 		backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-		backup.Finalizers = []string{vmBackupFinalizer}
+		backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 		backup.Status = &backupv1.VirtualMachineBackupStatus{
 			Conditions: []metav1.Condition{
 				newCondition(string(backupv1.ConditionProgressing), metav1.ConditionFalse, "Progressing", ""),
@@ -753,12 +764,12 @@ var _ = Describe("Backup Controller", func() {
 	It("should cleanup when VMI backup status is missing", func() {
 		backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 		backup.Status = &backupv1.VirtualMachineBackupStatus{
-			Type: backupv1.Full,
+			StartTimestamp: new(metav1.Now()),
 			Conditions: []metav1.Condition{
 				newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
 			},
 		}
-		backup.Finalizers = []string{vmBackupFinalizer}
+		backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 
 		vm := createVM(vmName)
 		controller.vmStore.Add(vm)
@@ -786,7 +797,7 @@ var _ = Describe("Backup Controller", func() {
 	Context("Backup deletion cleanup", func() {
 		It("should populate includedVolumes early when backup in progress and volumes available", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
@@ -798,9 +809,9 @@ var _ = Describe("Backup Controller", func() {
 			controller.vmStore.Add(vm)
 
 			// VMI with backup in progress but volumes already populated by virt-launcher
-			volumesInfo := []backupv1.BackupVolumeInfo{
-				{VolumeName: "rootdisk", DiskTarget: "vda"},
-				{VolumeName: "datadisk", DiskTarget: "vdb"},
+			volumesInfo := []v1.VirtualMachineInstanceBackupVolumeInfo{
+				{VolumeName: "rootdisk", Type: string(backupv1.Incremental)},
+				{VolumeName: "datadisk", Type: string(backupv1.Full)},
 			}
 			vmi := createInitializedVMI()
 			vmi.Status.ChangedBlockTracking.BackupStatus.Completed = false
@@ -812,31 +823,28 @@ var _ = Describe("Backup Controller", func() {
 
 			backupCopy, err := syncBackup(backup)
 			Expect(err).ToNot(HaveOccurred())
-			Expect(backupCopy.Status.IncludedVolumes).To(HaveLen(2))
-			Expect(backupCopy.Status.IncludedVolumes[0].VolumeName).To(Equal("rootdisk"))
-			Expect(backupCopy.Status.IncludedVolumes[1].VolumeName).To(Equal("datadisk"))
+			Expect(backupCopy.Status.IncludedVolumes).To(ConsistOf(
+				backupv1.BackupVolumeInfo{VolumeName: "rootdisk", Type: backupv1.Incremental},
+				backupv1.BackupVolumeInfo{VolumeName: "datadisk", Type: backupv1.Full},
+			))
 		})
 
 		It("should not update includedVolumes when already set in backup status", func() {
-			existingVolumes := []backupv1.BackupVolumeInfo{
-				{VolumeName: "rootdisk", DiskTarget: "vda"},
-			}
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
 				},
-				IncludedVolumes: existingVolumes, // Already set
+				IncludedVolumes: []backupv1.BackupVolumeInfo{{VolumeName: "rootdisk"}},
 			}
 
 			vm := createVM(vmName)
 			controller.vmStore.Add(vm)
 
-			// VMI with backup in progress and volumes available
 			vmi := createInitializedVMI()
 			vmi.Status.ChangedBlockTracking.BackupStatus.Completed = false
-			vmi.Status.ChangedBlockTracking.BackupStatus.Volumes = existingVolumes
+			vmi.Status.ChangedBlockTracking.BackupStatus.Volumes = []v1.VirtualMachineInstanceBackupVolumeInfo{{VolumeName: "rootdisk"}}
 			controller.vmiStore.Add(vmi)
 
 			pvc := createPVC(pvcName)
@@ -850,7 +858,7 @@ var _ = Describe("Backup Controller", func() {
 		DescribeTable("should set Quiesced condition correctly",
 			func(quiesceStatus string, expectedConditionStatus metav1.ConditionStatus, expectedReason string) {
 				backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-				backup.Finalizers = []string{vmBackupFinalizer}
+				backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 				backup.Status = &backupv1.VirtualMachineBackupStatus{
 					Conditions: []metav1.Condition{
 						newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
@@ -860,8 +868,8 @@ var _ = Describe("Backup Controller", func() {
 				vm := createVM(vmName)
 				controller.vmStore.Add(vm)
 
-				volumesInfo := []backupv1.BackupVolumeInfo{
-					{VolumeName: "rootdisk", DiskTarget: "vda"},
+				volumesInfo := []v1.VirtualMachineInstanceBackupVolumeInfo{
+					{VolumeName: "rootdisk"},
 				}
 				vmi := createInitializedVMI()
 				vmi.Status.ChangedBlockTracking.BackupStatus.Completed = false
@@ -887,7 +895,7 @@ var _ = Describe("Backup Controller", func() {
 
 		It("should set Quiesced condition when backup completes before reconcileActive runs", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
@@ -897,8 +905,8 @@ var _ = Describe("Backup Controller", func() {
 			vm := createVM(vmName)
 			controller.vmStore.Add(vm)
 
-			volumesInfo := []backupv1.BackupVolumeInfo{
-				{VolumeName: "rootdisk", DiskTarget: "vda"},
+			volumesInfo := []v1.VirtualMachineInstanceBackupVolumeInfo{
+				{VolumeName: "rootdisk"},
 			}
 			vmi := createVMI()
 			vmi.Status.ChangedBlockTracking.BackupStatus = &v1.VirtualMachineInstanceBackupStatus{
@@ -928,7 +936,7 @@ var _ = Describe("Backup Controller", func() {
 
 		It("should patch VMI to remove backup status when backup is completed", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
@@ -957,7 +965,7 @@ var _ = Describe("Backup Controller", func() {
 
 		It("should remove finalizer when a completed backup is being deleted", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionFalse, "Progressing", ""),
@@ -984,7 +992,7 @@ var _ = Describe("Backup Controller", func() {
 		It("should handle backup deletion during initialization when VMI is already gone", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 			backup.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 
 			patched := false
 			kubevirtClient.Fake.PrependReactor("patch", "virtualmachinebackups", func(action testing.Action) (handled bool, obj runtime.Object, err error) {
@@ -1003,7 +1011,7 @@ var _ = Describe("Backup Controller", func() {
 		It("should handle backup deletion during initialization when the VMI exists", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 			backup.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 
 			vm := createVM(vmName)
 			controller.vmStore.Add(vm)
@@ -1022,7 +1030,7 @@ var _ = Describe("Backup Controller", func() {
 		It("should retry cleanup if it fails when backup is deleted during initialization", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 			backup.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 
 			vm := createVM(vmName)
 			controller.vmStore.Add(vm)
@@ -1055,7 +1063,7 @@ var _ = Describe("Backup Controller", func() {
 		It("should fail backup if VMI is deleted while backup is progressing", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
-				Type: backupv1.Full,
+				StartTimestamp: new(metav1.Now()),
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
 				},
@@ -1264,7 +1272,7 @@ var _ = Describe("Backup Controller", func() {
 	Context("startBackup", func() {
 		It("should return error if updateSourceBackupInProgress fails", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{}
 
 			vm := createVM(vmName)
@@ -1288,7 +1296,7 @@ var _ = Describe("Backup Controller", func() {
 
 		It("should return error if Start backup command fails", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{}
 
 			vm := createVM(vmName)
@@ -1306,6 +1314,52 @@ var _ = Describe("Backup Controller", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("failed to send Start backup command"))
 		})
+
+		It("should add tracker finalizer when starting backup with tracker", func() {
+			backupTracker := createBackupTracker(backupTrackerName, vmName, "")
+			controller.backupTrackerInformer.GetStore().Add(backupTracker)
+
+			backup := createBackupWithTracker(backupName, vmName, pvcName)
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
+
+			vm := createVM(vmName)
+			controller.vmStore.Add(vm)
+
+			vmi := createVMIWithPVCAttached()
+			controller.vmiStore.Add(vmi)
+
+			pvc := createPVC(pvcName)
+			controller.pvcStore.Add(pvc)
+
+			trackerPatched := false
+			kubevirtClient.Fake.PrependReactor("patch", "virtualmachinebackuptrackers", func(action testing.Action) (handled bool, obj runtime.Object, err error) {
+				patchAction := action.(testing.PatchAction)
+				if patchAction.GetSubresource() == "" {
+					trackerPatched = true
+					Expect(string(patchAction.GetPatch())).To(ContainSubstring(backupv1.VirtualMachineBackupTrackerFinalizer))
+					updatedTracker := backupTracker.DeepCopy()
+					updatedTracker.Finalizers = []string{backupv1.VirtualMachineBackupTrackerFinalizer}
+					return true, updatedTracker, nil
+				}
+				return false, nil, nil
+			})
+
+			virtClient.EXPECT().VirtualMachineBackupTracker(testNamespace).
+				Return(kubevirtClient.BackupV1beta1().VirtualMachineBackupTrackers(testNamespace)).AnyTimes()
+
+			vmiInterface.EXPECT().
+				Patch(gomock.Any(), vmName, types.JSONPatchType, gomock.Any(), gomock.Any()).
+				Return(vmi, nil)
+			vmiInterface.EXPECT().
+				Backup(gomock.Any(), vmName, gomock.Any()).
+				Return(nil)
+
+			backupCopy, err := syncBackup(backup)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(trackerPatched).To(BeTrue())
+			Expect(meta.IsStatusConditionTrue(backupCopy.Status.Conditions, string(backupv1.ConditionProgressing))).To(BeTrue())
+		})
+
 	})
 
 	Context("updateSourceBackupInProgress", func() {
@@ -1400,7 +1454,7 @@ var _ = Describe("Backup Controller", func() {
 
 	It("should attach PVC and return when PVC not yet attached", func() {
 		backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-		backup.Finalizers = []string{vmBackupFinalizer}
+		backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 
 		vm := createVM(vmName)
 		controller.vmStore.Add(vm)
@@ -1425,7 +1479,7 @@ var _ = Describe("Backup Controller", func() {
 
 	It("should successfully initiate backup with Full type", func() {
 		backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-		backup.Finalizers = []string{vmBackupFinalizer}
+		backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 
 		vm := createVM(vmName)
 		controller.vmStore.Add(vm)
@@ -1452,15 +1506,16 @@ var _ = Describe("Backup Controller", func() {
 		backupCopy, err := syncBackup(backup)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(meta.IsStatusConditionTrue(backupCopy.Status.Conditions, string(backupv1.ConditionProgressing))).To(BeTrue())
-		Expect(backupCopy.Status.Type).To(Equal(backupv1.Full))
+		Expect(backupCopy.Status.StartTimestamp).ToNot(BeNil())
 	})
 
 	It("should initiate full backup when backupTracker exists but has no LatestCheckpoint", func() {
 		backupTracker := createBackupTracker(backupTrackerName, vmName, "")
+		backupTracker.Finalizers = []string{backupv1.VirtualMachineBackupTrackerFinalizer}
 		controller.backupTrackerInformer.GetStore().Add(backupTracker)
 
 		backup := createBackupWithTracker(backupName, vmName, pvcName)
-		backup.Finalizers = []string{vmBackupFinalizer}
+		backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 
 		vm := createVM(vmName)
 		controller.vmStore.Add(vm)
@@ -1488,15 +1543,16 @@ var _ = Describe("Backup Controller", func() {
 		backupCopy, err := syncBackup(backup)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(meta.IsStatusConditionTrue(backupCopy.Status.Conditions, string(backupv1.ConditionProgressing))).To(BeTrue())
-		Expect(backupCopy.Status.Type).To(Equal(backupv1.Full))
+		Expect(backupCopy.Status.StartTimestamp).ToNot(BeNil())
 	})
 
 	It("should initiate incremental backup when backupTracker has LatestCheckpoint", func() {
 		backupTracker := createBackupTracker(backupTrackerName, vmName, checkpointName)
+		backupTracker.Finalizers = []string{backupv1.VirtualMachineBackupTrackerFinalizer}
 		controller.backupTrackerInformer.GetStore().Add(backupTracker)
 
 		backup := createBackupWithTracker(backupName, vmName, pvcName)
-		backup.Finalizers = []string{vmBackupFinalizer}
+		backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 
 		vm := createVM(vmName)
 		controller.vmStore.Add(vm)
@@ -1519,21 +1575,23 @@ var _ = Describe("Backup Controller", func() {
 				Expect(options.TargetPath).ToNot(BeNil())
 				Expect(options.Incremental).ToNot(BeNil())
 				Expect(*options.Incremental).To(Equal(checkpointName))
+				Expect(options.IncrementalCreationTime).To(Equal(backupTracker.Status.LatestCheckpoint.CreationTime))
 				return nil
 			})
 
 		backupCopy, err := syncBackup(backup)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(meta.IsStatusConditionTrue(backupCopy.Status.Conditions, string(backupv1.ConditionProgressing))).To(BeTrue())
-		Expect(backupCopy.Status.Type).To(Equal(backupv1.Incremental))
+		Expect(backupCopy.Status.StartTimestamp).ToNot(BeNil())
 	})
 
 	It("should initiate full backup with ForceFullBackup even with LatestCheckpoint", func() {
 		backupTracker := createBackupTracker(backupTrackerName, vmName, checkpointName)
+		backupTracker.Finalizers = []string{backupv1.VirtualMachineBackupTrackerFinalizer}
 		controller.backupTrackerInformer.GetStore().Add(backupTracker)
 
 		backup := createBackupWithTracker(backupName, vmName, pvcName)
-		backup.Finalizers = []string{vmBackupFinalizer}
+		backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 		backup.Spec.ForceFullBackup = true
 
 		vm := createVM(vmName)
@@ -1562,12 +1620,12 @@ var _ = Describe("Backup Controller", func() {
 		backupCopy, err := syncBackup(backup)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(meta.IsStatusConditionTrue(backupCopy.Status.Conditions, string(backupv1.ConditionProgressing))).To(BeTrue())
-		Expect(backupCopy.Status.Type).To(Equal(backupv1.Full))
+		Expect(backupCopy.Status.StartTimestamp).ToNot(BeNil())
 	})
 
 	It("should return error when cleanup not complete for finished backup", func() {
 		backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-		backup.Finalizers = []string{vmBackupFinalizer}
+		backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 		backup.Status = &backupv1.VirtualMachineBackupStatus{
 			Conditions: []metav1.Condition{
 				newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
@@ -1597,7 +1655,7 @@ var _ = Describe("Backup Controller", func() {
 
 	It("should remove backup status from VMI and return completed event when already detached", func() {
 		backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
-		backup.Finalizers = []string{vmBackupFinalizer}
+		backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 		backup.Status = &backupv1.VirtualMachineBackupStatus{
 			Conditions: []metav1.Condition{
 				newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
@@ -1608,9 +1666,9 @@ var _ = Describe("Backup Controller", func() {
 		controller.vmStore.Add(vm)
 
 		// VMI with backup completed and PVC already detached
-		volumesInfo := []backupv1.BackupVolumeInfo{
-			{VolumeName: "rootdisk", DiskTarget: "vda"},
-			{VolumeName: "datadisk", DiskTarget: "vdb"},
+		volumesInfo := []v1.VirtualMachineInstanceBackupVolumeInfo{
+			{VolumeName: "rootdisk"},
+			{VolumeName: "datadisk"},
 		}
 		vmi := createVMI()
 		vmi.Status.ChangedBlockTracking.BackupStatus = &v1.VirtualMachineInstanceBackupStatus{
@@ -1642,13 +1700,13 @@ var _ = Describe("Backup Controller", func() {
 		Expect(backupCopy.Status.CheckpointName).To(BeNil())
 	})
 
-	DescribeTable("should update backupTracker with checkpoint and volumes info when backup completes",
+	DescribeTable("should update backupTracker with the new checkpoint when backup completes",
 		func(existingCheckpoint string, expectedOp string) {
 			backupTracker := createBackupTracker(backupTrackerName, vmName, existingCheckpoint)
 			controller.backupTrackerInformer.GetStore().Add(backupTracker)
 
 			backup := createBackupWithTracker(backupName, vmName, pvcName)
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
@@ -1661,9 +1719,9 @@ var _ = Describe("Backup Controller", func() {
 			controller.vmStore.Add(vm)
 
 			// VMI with backup completed, checkpoint name, and volumes info
-			volumesInfo := []backupv1.BackupVolumeInfo{
-				{VolumeName: "rootdisk", DiskTarget: "vda"},
-				{VolumeName: "datadisk", DiskTarget: "vdb"},
+			volumesInfo := []v1.VirtualMachineInstanceBackupVolumeInfo{
+				{VolumeName: "rootdisk"},
+				{VolumeName: "datadisk"},
 			}
 			vmi := createVMI()
 			vmi.Status.ChangedBlockTracking.BackupStatus = &v1.VirtualMachineInstanceBackupStatus{
@@ -1682,7 +1740,7 @@ var _ = Describe("Backup Controller", func() {
 				Patch(gomock.Any(), vmName, types.JSONPatchType, gomock.Any(), gomock.Any()).
 				Return(vmi, nil)
 
-			// Expect patch to update backupTracker with checkpoint and volumes info
+			// Expect patch to update backupTracker with the new checkpoint
 			trackerPatched := false
 			kubevirtClient.Fake.PrependReactor("patch", "virtualmachinebackuptrackers", func(action testing.Action) (handled bool, obj runtime.Object, err error) {
 				patchAction := action.(testing.PatchAction)
@@ -1694,25 +1752,19 @@ var _ = Describe("Backup Controller", func() {
 				Expect(string(patchBytes)).To(ContainSubstring(expectedOp))
 				Expect(string(patchBytes)).To(ContainSubstring("latestCheckpoint"))
 				Expect(string(patchBytes)).To(ContainSubstring(checkpointName))
-				Expect(string(patchBytes)).To(ContainSubstring("volumes"))
-				Expect(string(patchBytes)).To(ContainSubstring("rootdisk"))
-				Expect(string(patchBytes)).To(ContainSubstring("vda"))
-				Expect(string(patchBytes)).To(ContainSubstring("datadisk"))
-				Expect(string(patchBytes)).To(ContainSubstring("vdb"))
 
 				updatedTracker := backupTracker.DeepCopy()
 				updatedTracker.Status = &backupv1.VirtualMachineBackupTrackerStatus{
 					LatestCheckpoint: &backupv1.BackupCheckpoint{
 						Name:         checkpointName,
 						CreationTime: &metav1.Time{Time: metav1.Now().Time},
-						Volumes:      volumesInfo,
 					},
 				}
 				return true, updatedTracker, nil
 			})
 
 			virtClient.EXPECT().VirtualMachineBackupTracker(testNamespace).
-				Return(kubevirtClient.BackupV1alpha1().VirtualMachineBackupTrackers(testNamespace))
+				Return(kubevirtClient.BackupV1beta1().VirtualMachineBackupTrackers(testNamespace))
 
 			backupCopy, err := syncBackup(backup)
 			Expect(err).ToNot(HaveOccurred())
@@ -1720,9 +1772,7 @@ var _ = Describe("Backup Controller", func() {
 			Expect(trackerPatched).To(BeTrue())
 			Expect(backupCopy.Status.IncludedVolumes).To(HaveLen(2))
 			Expect(backupCopy.Status.IncludedVolumes[0].VolumeName).To(Equal("rootdisk"))
-			Expect(backupCopy.Status.IncludedVolumes[0].DiskTarget).To(Equal("vda"))
 			Expect(backupCopy.Status.IncludedVolumes[1].VolumeName).To(Equal("datadisk"))
-			Expect(backupCopy.Status.IncludedVolumes[1].DiskTarget).To(Equal("vdb"))
 		},
 		Entry("when tracker has no previous checkpoint", "", "\"op\":\"add\""),
 		Entry("when tracker already has a checkpoint", "old-checkpoint", "\"op\":\"replace\""),
@@ -1733,7 +1783,7 @@ var _ = Describe("Backup Controller", func() {
 		controller.backupTrackerInformer.GetStore().Add(backupTracker)
 
 		backup := createBackupWithTracker(backupName, vmName, pvcName)
-		backup.Finalizers = []string{vmBackupFinalizer}
+		backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 		backup.Status = &backupv1.VirtualMachineBackupStatus{
 			Conditions: []metav1.Condition{
 				newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
@@ -1763,7 +1813,7 @@ var _ = Describe("Backup Controller", func() {
 		})
 
 		virtClient.EXPECT().VirtualMachineBackupTracker(testNamespace).
-			Return(kubevirtClient.BackupV1alpha1().VirtualMachineBackupTrackers(testNamespace))
+			Return(kubevirtClient.BackupV1beta1().VirtualMachineBackupTrackers(testNamespace))
 
 		// Expect VMI patch for detaching PVC (cleanup returns early)
 		vmiInterface.EXPECT().
@@ -1784,7 +1834,7 @@ var _ = Describe("Backup Controller", func() {
 		BeforeEach(func() {
 			backup = createBackup(backupName, vmName, pvcName, backupv1.PullMode)
 			backup.CreationTimestamp = metav1.Now()
-			backup.Finalizers = []string{vmBackupFinalizer}
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
@@ -1793,6 +1843,22 @@ var _ = Describe("Backup Controller", func() {
 			vmExport = createBackupVMExport(backup)
 			vmi = createInitializedVMI()
 			controller.vmiStore.Add(vmi)
+		})
+
+		It("creates the export with a nil TokenSecretRef when the backup specifies none", func() {
+			Expect(controller.createBackupExport(backup)).To(Succeed())
+			created, err := kubevirtClient.ExportV1().VirtualMachineExports(testNamespace).Get(context.Background(), backup.Name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(created.Spec.TokenSecretRef).To(BeNil())
+		})
+
+		It("creates the export with the backup's TokenSecretRef when set", func() {
+			backup.Spec.TokenSecretRef = "my-secret"
+			Expect(controller.createBackupExport(backup)).To(Succeed())
+			created, err := kubevirtClient.ExportV1().VirtualMachineExports(testNamespace).Get(context.Background(), backup.Name, metav1.GetOptions{})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(created.Spec.TokenSecretRef).ToNot(BeNil())
+			Expect(*created.Spec.TokenSecretRef).To(Equal("my-secret"))
 		})
 
 		It("should return false for a new backup", func() {
@@ -1838,9 +1904,6 @@ var _ = Describe("Backup Controller", func() {
 		})
 
 		It("should return nil when export is not yet in Ready phase", func() {
-			exportUID := types.UID("test-export-uid")
-			backup.Status.ExportUID = &exportUID
-
 			vmExport = createBackupVMExport(backup)
 			vmExport.Status = &exportv1.VirtualMachineExportStatus{Phase: exportv1.Pending}
 			controller.vmExportStore.Add(vmExport)
@@ -1850,31 +1913,24 @@ var _ = Describe("Backup Controller", func() {
 		})
 
 		It("should update includedVolumes when export is in Ready phase but the backup has no included volumes", func() {
-			exportUID := types.UID("test-export-uid")
-			backup.Status.ExportUID = &exportUID
-
 			vmExport := createBackupVMExport(backup)
 			vmExport.Status = &exportv1.VirtualMachineExportStatus{Phase: exportv1.Ready}
 			controller.vmExportStore.Add(vmExport)
 
-			volume := backupv1.BackupVolumeInfo{
+			volume := v1.VirtualMachineInstanceBackupVolumeInfo{
 				VolumeName: "datadisk",
-				DiskTarget: "vda",
 			}
 			vmi.Status.ChangedBlockTracking.BackupStatus.Volumes = append(vmi.Status.ChangedBlockTracking.BackupStatus.Volumes, volume)
 			controller.vmiStore.Update(vmi)
 
 			backupCopy, err := syncBackup(backup)
 			Expect(err).ToNot(HaveOccurred())
-			Expect(backupCopy.Status.IncludedVolumes).To(ContainElement(volume))
+			Expect(backupCopy.Status.IncludedVolumes).To(ContainElement(backupv1.BackupVolumeInfo{VolumeName: "datadisk"}))
 		})
 
 		It("should return an error when export is ready but has no links", func() {
-			exportUID := types.UID("test-export-uid")
-			backup.Status.ExportUID = &exportUID
 			backup.Status.IncludedVolumes = append(backup.Status.IncludedVolumes, backupv1.BackupVolumeInfo{
 				VolumeName: "datadisk",
-				DiskTarget: "vda",
 			})
 			vmExport.Status = &exportv1.VirtualMachineExportStatus{Phase: exportv1.Ready, Links: nil}
 			controller.vmExportStore.Add(vmExport)
@@ -1885,12 +1941,10 @@ var _ = Describe("Backup Controller", func() {
 		})
 
 		It("should return an error when the export is ready but the cert is empty", func() {
-			exportUID := types.UID("test-export-uid")
-			backup.Status.ExportUID = &exportUID
 			backup.Status.IncludedVolumes = append(backup.Status.IncludedVolumes, backupv1.BackupVolumeInfo{
 				VolumeName: "datadisk",
-				DiskTarget: "vda",
 			})
+
 			vmExport.Status = &exportv1.VirtualMachineExportStatus{
 				Phase: exportv1.Ready,
 				Links: &exportv1.VirtualMachineExportLinks{
@@ -1906,6 +1960,7 @@ var _ = Describe("Backup Controller", func() {
 					},
 				},
 			}
+
 			controller.vmExportStore.Add(vmExport)
 
 			_, err := syncBackup(backup)
@@ -1914,14 +1969,12 @@ var _ = Describe("Backup Controller", func() {
 		})
 
 		It("should return ExportReady with populated endpoints using internal links", func() {
-			exportUID := types.UID("test-export-uid")
-			backup.Status.ExportUID = &exportUID
 			backup.Status.IncludedVolumes = []backupv1.BackupVolumeInfo{{VolumeName: pvcName}}
 			vmExport.Status = &exportv1.VirtualMachineExportStatus{
 				Phase: exportv1.Ready,
 				Links: &exportv1.VirtualMachineExportLinks{
 					Internal: &exportv1.VirtualMachineExportLink{
-						Cert: "test",
+						Cert: "internal-cert",
 						Backups: []exportv1.VirtualMachineExportBackup{{
 							Name: pvcName,
 							Endpoints: []exportv1.VirtualMachineExportBackupEndpoint{
@@ -1937,22 +1990,30 @@ var _ = Describe("Backup Controller", func() {
 			backupCopy, err := syncBackup(backup)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(progressingReason(backupCopy)).To(Equal(backupv1.ReasonExportReady))
-			Expect(backupCopy.Status.EndpointCert).ToNot(BeNil())
-			Expect(*backupCopy.Status.EndpointCert).ToNot(BeEmpty())
+			Expect(backupCopy.Status.Links.Internal.Cert).ToNot(BeEmpty())
+			Expect(backupCopy.Status.Links.Internal.Cert).To(Equal("internal-cert"))
 			Expect(backupCopy.Status.IncludedVolumes).To(HaveLen(1))
-			Expect(backupCopy.Status.IncludedVolumes[0].DataEndpoint).To(Equal("/data"))
-			Expect(backupCopy.Status.IncludedVolumes[0].MapEndpoint).To(Equal("/map"))
+			Expect(backupCopy.Status.IncludedVolumes[0].VolumeName).To(Equal(pvcName))
+			Expect(backupCopy.Status.Links.Internal.Volumes[0].DataEndpoint).To(Equal("/data"))
+			Expect(backupCopy.Status.Links.Internal.Volumes[0].MapEndpoint).To(Equal("/map"))
+
+			Expect(backupCopy.Status.Links).ToNot(BeNil())
+			Expect(backupCopy.Status.Links.Internal).ToNot(BeNil())
+			Expect(backupCopy.Status.Links.Internal.Cert).To(Equal("internal-cert"))
+			Expect(backupCopy.Status.Links.Internal.Volumes).To(HaveLen(1))
+			Expect(backupCopy.Status.Links.Internal.Volumes[0].VolumeName).To(Equal(pvcName))
+			Expect(backupCopy.Status.Links.Internal.Volumes[0].DataEndpoint).To(Equal("/data"))
+			Expect(backupCopy.Status.Links.Internal.Volumes[0].MapEndpoint).To(Equal("/map"))
+			Expect(backupCopy.Status.Links.External).To(BeNil())
 		})
 
-		It("should prioritize external links over internal links", func() {
-			exportUID := types.UID("test-export-uid")
-			backup.Status.ExportUID = &exportUID
+		It("should populate Links with both internal and external endpoints", func() {
 			backup.Status.IncludedVolumes = []backupv1.BackupVolumeInfo{{VolumeName: pvcName}}
 			vmExport.Status = &exportv1.VirtualMachineExportStatus{
 				Phase: exportv1.Ready,
 				Links: &exportv1.VirtualMachineExportLinks{
 					Internal: &exportv1.VirtualMachineExportLink{
-						Cert: "test",
+						Cert: "internal-cert",
 						Backups: []exportv1.VirtualMachineExportBackup{{
 							Name: pvcName,
 							Endpoints: []exportv1.VirtualMachineExportBackupEndpoint{
@@ -1962,7 +2023,7 @@ var _ = Describe("Backup Controller", func() {
 						}},
 					},
 					External: &exportv1.VirtualMachineExportLink{
-						Cert: "test",
+						Cert: "external-cert",
 						Backups: []exportv1.VirtualMachineExportBackup{{
 							Name: pvcName,
 							Endpoints: []exportv1.VirtualMachineExportBackupEndpoint{
@@ -1978,14 +2039,24 @@ var _ = Describe("Backup Controller", func() {
 			backupCopy, err := syncBackup(backup)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(progressingReason(backupCopy)).To(Equal(backupv1.ReasonExportReady))
-			Expect(backupCopy.Status.IncludedVolumes).To(HaveLen(1))
-			Expect(backupCopy.Status.IncludedVolumes[0].DataEndpoint).To(Equal("/external/data"))
-			Expect(backupCopy.Status.IncludedVolumes[0].MapEndpoint).To(Equal("/external/map"))
+
+			By("Verifying Links contains both internal and external")
+			Expect(backupCopy.Status.Links).ToNot(BeNil())
+
+			Expect(backupCopy.Status.Links.Internal).ToNot(BeNil())
+			Expect(backupCopy.Status.Links.Internal.Cert).To(Equal("internal-cert"))
+			Expect(backupCopy.Status.Links.Internal.Volumes).To(HaveLen(1))
+			Expect(backupCopy.Status.Links.Internal.Volumes[0].DataEndpoint).To(Equal("/internal/data"))
+			Expect(backupCopy.Status.Links.Internal.Volumes[0].MapEndpoint).To(Equal("/internal/map"))
+
+			Expect(backupCopy.Status.Links.External).ToNot(BeNil())
+			Expect(backupCopy.Status.Links.External.Cert).To(Equal("external-cert"))
+			Expect(backupCopy.Status.Links.External.Volumes).To(HaveLen(1))
+			Expect(backupCopy.Status.Links.External.Volumes[0].DataEndpoint).To(Equal("/external/data"))
+			Expect(backupCopy.Status.Links.External.Volumes[0].MapEndpoint).To(Equal("/external/map"))
 		})
 
 		It("should map endpoints independently for multiple volumes", func() {
-			exportUID := types.UID("test-export-uid")
-			backup.Status.ExportUID = &exportUID
 			backup.Status.IncludedVolumes = []backupv1.BackupVolumeInfo{
 				{VolumeName: "rootdisk"},
 				{VolumeName: "datadisk"},
@@ -1994,7 +2065,7 @@ var _ = Describe("Backup Controller", func() {
 				Phase: exportv1.Ready,
 				Links: &exportv1.VirtualMachineExportLinks{
 					Internal: &exportv1.VirtualMachineExportLink{
-						Cert: pvcName,
+						Cert: "test-cert",
 						Backups: []exportv1.VirtualMachineExportBackup{
 							{
 								Name: "rootdisk",
@@ -2020,9 +2091,43 @@ var _ = Describe("Backup Controller", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(backupCopy.Status.IncludedVolumes).To(HaveLen(2))
 			for _, vol := range backupCopy.Status.IncludedVolumes {
-				Expect(vol.DataEndpoint).To(ContainSubstring(vol.VolumeName))
-				Expect(vol.MapEndpoint).To(ContainSubstring(vol.VolumeName))
+				Expect(vol.VolumeName).To(ContainSubstring(vol.VolumeName))
 			}
+
+			Expect(backupCopy.Status.Links).ToNot(BeNil())
+			Expect(backupCopy.Status.Links.Internal).ToNot(BeNil())
+			Expect(backupCopy.Status.Links.Internal.Volumes).To(HaveLen(2))
+			volsByName := make(map[string]backupv1.BackupVolumeLink)
+			for _, vol := range backupCopy.Status.Links.Internal.Volumes {
+				volsByName[vol.VolumeName] = vol
+			}
+			Expect(volsByName).To(HaveKey("rootdisk"))
+			Expect(volsByName).To(HaveKey("datadisk"))
+			Expect(volsByName["rootdisk"].DataEndpoint).To(Equal("/rootdisk/data"))
+			Expect(volsByName["rootdisk"].MapEndpoint).To(Equal("/rootdisk/map"))
+			Expect(volsByName["datadisk"].DataEndpoint).To(Equal("/datadisk/data"))
+			Expect(volsByName["datadisk"].MapEndpoint).To(Equal("/datadisk/map"))
+		})
+
+		It("should set Links with cert but empty volumes when export has no backup entries", func() {
+			backup.Status.IncludedVolumes = []backupv1.BackupVolumeInfo{{VolumeName: pvcName}}
+			vmExport.Status = &exportv1.VirtualMachineExportStatus{
+				Phase: exportv1.Ready,
+				Links: &exportv1.VirtualMachineExportLinks{
+					Internal: &exportv1.VirtualMachineExportLink{
+						Cert: "some-cert",
+					},
+				},
+			}
+			controller.vmExportStore.Add(vmExport)
+
+			backupCopy, err := syncBackup(backup)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(progressingReason(backupCopy)).To(Equal(backupv1.ReasonExportReady))
+			Expect(backupCopy.Status.Links).ToNot(BeNil())
+			Expect(backupCopy.Status.Links.Internal).ToNot(BeNil())
+			Expect(backupCopy.Status.Links.Internal.Cert).To(Equal("some-cert"))
+			Expect(backupCopy.Status.Links.Internal.Volumes).To(BeEmpty())
 		})
 
 		It("should return an error when export exists but is not owned by this backup", func() {
@@ -2144,6 +2249,155 @@ var _ = Describe("Backup Controller", func() {
 			_, err := syncBackup(backup)
 			Expect(err).To(MatchError(errCleanupPending))
 			Expect(deleteCalled).To(BeTrue())
+		})
+
+		It("should delete the export when the VMI is deleted during the backup", func() {
+			backup.Status.StartTimestamp = new(metav1.Now())
+			Expect(controller.vmiStore.Delete(vmi)).To(Succeed())
+			controller.vmExportStore.Add(vmExport)
+
+			deleteCalled := false
+			kubevirtClient.Fake.PrependReactor("delete", "virtualmachineexports", func(action testing.Action) (handled bool, ret runtime.Object, err error) {
+				deleteAction := action.(testing.DeleteAction)
+				if deleteAction.GetName() == vmExport.Name && deleteAction.GetNamespace() == backup.Namespace {
+					deleteCalled = true
+				}
+				return false, nil, nil
+			})
+
+			backupCopy, err := syncBackup(backup)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(deleteCalled).To(BeTrue())
+			failedCond := meta.FindStatusCondition(backupCopy.Status.Conditions, string(backupv1.ConditionFailed))
+			Expect(failedCond).ToNot(BeNil())
+			Expect(failedCond.Reason).To(Equal(backupv1.ReasonSourceLost))
+		})
+
+		It("should reset Links to nil when a new export is created", func() {
+			backup.Status.Links = &backupv1.BackupLinks{
+				Internal: &backupv1.BackupLink{
+					Cert: "old-cert",
+					Volumes: []backupv1.BackupVolumeLink{{
+						VolumeName:   "old-vol",
+						DataEndpoint: "/old/data",
+						MapEndpoint:  "/old/map",
+					}},
+				},
+			}
+
+			backupCopy, err := syncBackup(backup)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(progressingReason(backupCopy)).To(Equal(backupv1.ReasonPreparingExport))
+			Expect(backupCopy.Status.Links).To(BeNil())
+		})
+
+	})
+
+	Context("buildBackupLinks and toBackupLink helpers", func() {
+		newExportLink := func(cert string) *exportv1.VirtualMachineExportLink {
+			return &exportv1.VirtualMachineExportLink{
+				Cert: cert,
+				Backups: []exportv1.VirtualMachineExportBackup{{
+					Name: "vol1",
+					Endpoints: []exportv1.VirtualMachineExportBackupEndpoint{
+						{
+							Url:      "/data",
+							Endpoint: exportv1.Data,
+						},
+					},
+				}},
+			}
+		}
+
+		newBackupLink := func(cert string) *backupv1.BackupLink {
+			return &backupv1.BackupLink{
+				Cert: cert,
+				Volumes: []backupv1.BackupVolumeLink{
+					{
+						VolumeName:   "vol1",
+						DataEndpoint: "/data",
+					},
+				},
+			}
+		}
+
+		DescribeTable("buildBackupLinks",
+			func(
+				links *exportv1.VirtualMachineExportLinks,
+				expected *backupv1.BackupLinks,
+				expectedError string,
+			) {
+				result, err := buildBackupLinks(links)
+
+				if expectedError != "" {
+					Expect(err).To(HaveOccurred())
+					Expect(err).To(MatchError(ContainSubstring(expectedError)))
+					Expect(result).To(BeNil())
+					return
+				}
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(result).To(Equal(expected))
+			},
+
+			Entry(
+				"returns an error when input is nil",
+				(*exportv1.VirtualMachineExportLinks)(nil),
+				(*backupv1.BackupLinks)(nil),
+				"no backup links",
+			),
+
+			Entry(
+				"returns an error when both internal and external are nil",
+				&exportv1.VirtualMachineExportLinks{},
+				(*backupv1.BackupLinks)(nil),
+				"no backup links",
+			),
+
+			Entry(
+				"returns an error when the internal certificate is empty",
+				&exportv1.VirtualMachineExportLinks{
+					Internal: newExportLink(""),
+				},
+				(*backupv1.BackupLinks)(nil),
+				"internal link has no cert exposed",
+			),
+
+			Entry(
+				"builds internal backup links",
+				&exportv1.VirtualMachineExportLinks{
+					Internal: newExportLink("internal-cert"),
+				},
+				&backupv1.BackupLinks{
+					Internal: newBackupLink("internal-cert"),
+				},
+				"",
+			),
+
+			Entry(
+				"allows an empty certificate on the external link",
+				&exportv1.VirtualMachineExportLinks{
+					Internal: newExportLink("internal-cert"),
+					External: newExportLink(""),
+				},
+				&backupv1.BackupLinks{
+					Internal: newBackupLink("internal-cert"),
+					External: newBackupLink(""),
+				},
+				"",
+			),
+		)
+
+		It("should return BackupLink with cert but no volumes when backups are empty", func() {
+			link := &exportv1.VirtualMachineExportLink{
+				Cert: "some-cert",
+			}
+
+			result := toBackupLink(link)
+
+			Expect(result).ToNot(BeNil())
+			Expect(result.Cert).To(Equal("some-cert"))
+			Expect(result.Volumes).To(BeEmpty())
 		})
 	})
 })

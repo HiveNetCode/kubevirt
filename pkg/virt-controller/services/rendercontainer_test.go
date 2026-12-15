@@ -30,11 +30,11 @@ var _ = Describe("Container spec renderer", func() {
 
 	Context("with non root user option", func() {
 		BeforeEach(func() {
-			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithNonRoot(nonRootUser))
+			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithNonRoot(nonRootUser))
 		})
 
 		It("should feature the XDG environment variables", func() {
-			Expect(specRenderer.Render(exampleCommand).Env).Should(
+			Expect(specRenderer.Render().Env).Should(
 				ConsistOf(
 					k8sv1.EnvVar{
 						Name:  cacheHomeEnvVarName,
@@ -57,11 +57,11 @@ var _ = Describe("Container spec renderer", func() {
 		}
 		Context("a VMI running as root", func() {
 			BeforeEach(func() {
-				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCapabilities(simplestVMI()))
+				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithCapabilities(simplestVMI()))
 			})
 
 			It("must request to add the NET_BIND_SERVICE and SYS_NICE capabilities", func() {
-				Expect(specRenderer.Render(exampleCommand).SecurityContext.Capabilities.Add).To(
+				Expect(specRenderer.Render().SecurityContext.Capabilities.Add).To(
 					ConsistOf(allowedCapabilities))
 			})
 
@@ -72,11 +72,11 @@ var _ = Describe("Container spec renderer", func() {
 						containerName,
 						img,
 						pullPolicy,
-						WithCapabilities(vmiWithVirtioFS(rootUser)))
+						WithCommand(exampleCommand), WithCapabilities(vmiWithVirtioFS(rootUser)))
 				})
 
 				It("cannot request additional capabilities", func() {
-					Expect(specRenderer.Render(exampleCommand).SecurityContext.Capabilities.Add).Should(
+					Expect(specRenderer.Render().SecurityContext.Capabilities.Add).Should(
 						ConsistOf(allowedCapabilities))
 				})
 			})
@@ -89,11 +89,11 @@ var _ = Describe("Container spec renderer", func() {
 					containerName,
 					img,
 					pullPolicy,
-					WithCapabilities(nonRootVMI(nonRootUser)))
+					WithCommand(exampleCommand), WithCapabilities(nonRootVMI(nonRootUser)))
 			})
 
 			It("must request the NET_BIND_SERVICE capability", func() {
-				Expect(specRenderer.Render(exampleCommand).SecurityContext.Capabilities.Add).Should(
+				Expect(specRenderer.Render().SecurityContext.Capabilities.Add).Should(
 					ConsistOf(k8sv1.Capability(CAP_NET_BIND_SERVICE)))
 			})
 		})
@@ -107,7 +107,8 @@ var _ = Describe("Container spec renderer", func() {
 						PasstBinding: &v1.InterfacePasstBinding{},
 					},
 				}}
-				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCapabilities(vmi))
+				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy,
+					WithCommand(exampleCommand), WithCapabilities(vmi))
 			})
 
 			It("must request the passt sandbox capabilities", func() {
@@ -116,7 +117,7 @@ var _ = Describe("Container spec renderer", func() {
 				// launcher runs as non-root, so these caps only reach passt
 				// through the file capabilities on /usr/bin/passt (see
 				// rpm/BUILD.bazel) ∩ the bounding set requested here.
-				Expect(specRenderer.Render(exampleCommand).SecurityContext.Capabilities.Add).To(
+				Expect(specRenderer.Render().SecurityContext.Capabilities.Add).To(
 					ConsistOf(
 						k8sv1.Capability(CAP_NET_BIND_SERVICE),
 						k8sv1.Capability(CAP_SYS_NICE),
@@ -130,8 +131,9 @@ var _ = Describe("Container spec renderer", func() {
 
 	Context("with allow privilege escalation option", func() {
 		It("should default to AllowPrivilegeEscalation=false for a non-root container", func() {
-			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithNonRoot(nonRootUser))
-			Expect(specRenderer.Render(exampleCommand).SecurityContext.AllowPrivilegeEscalation).To(
+			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy,
+				WithCommand(exampleCommand), WithNonRoot(nonRootUser))
+			Expect(specRenderer.Render().SecurityContext.AllowPrivilegeEscalation).To(
 				Equal(pointer.P(false)))
 		})
 
@@ -140,17 +142,19 @@ var _ = Describe("Container spec renderer", func() {
 			// time, which the kernel suppresses while no-new-privs (the
 			// runtime effect of allowPrivilegeEscalation=false) is active.
 			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy,
+				WithCommand(exampleCommand),
 				WithNonRoot(nonRootUser),
 				WithAllowPrivilegeEscalation(true))
-			Expect(specRenderer.Render(exampleCommand).SecurityContext.AllowPrivilegeEscalation).To(
+			Expect(specRenderer.Render().SecurityContext.AllowPrivilegeEscalation).To(
 				Equal(pointer.P(true)))
 		})
 	})
 
 	Context("with apparmor profile option", func() {
 		It("should default to no AppArmorProfile for a non-root container", func() {
-			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithNonRoot(nonRootUser))
-			Expect(specRenderer.Render(exampleCommand).SecurityContext.AppArmorProfile).To(BeNil())
+			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy,
+				WithCommand(exampleCommand), WithNonRoot(nonRootUser))
+			Expect(specRenderer.Render().SecurityContext.AppArmorProfile).To(BeNil())
 		})
 
 		It("should honor an explicit AppArmorProfile override for a non-root container", func() {
@@ -159,9 +163,10 @@ var _ = Describe("Container spec renderer", func() {
 			// apparmor.d) denies with a mount(2) EPERM, so passt VMIs
 			// run the compute container unconfined.
 			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy,
+				WithCommand(exampleCommand),
 				WithNonRoot(nonRootUser),
 				WithAppArmorProfile(k8sv1.AppArmorProfile{Type: k8sv1.AppArmorProfileTypeUnconfined}))
-			Expect(specRenderer.Render(exampleCommand).SecurityContext.AppArmorProfile).To(
+			Expect(specRenderer.Render().SecurityContext.AppArmorProfile).To(
 				Equal(&k8sv1.AppArmorProfile{Type: k8sv1.AppArmorProfileTypeUnconfined}))
 		})
 	})
@@ -173,8 +178,8 @@ var _ = Describe("Container spec renderer", func() {
 		)
 
 		DescribeTable("the expected `VolumeDevice`s are rendered into the container", func(devices ...k8sv1.VolumeDevice) {
-			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithVolumeDevices(devices...))
-			Expect(specRenderer.Render(exampleCommand).VolumeDevices).To(ConsistOf(devices))
+			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithVolumeDevices(devices...))
+			Expect(specRenderer.Render().VolumeDevices).To(ConsistOf(devices))
 		},
 			Entry("no volume devices are passed as options"),
 			Entry("one optional volume device is added to the renderer", volumeDevice(volumeName, volumePath)),
@@ -188,8 +193,8 @@ var _ = Describe("Container spec renderer", func() {
 		)
 
 		DescribeTable("the expected `VolumeMount`s are rendered into the container", func(mounts ...k8sv1.VolumeMount) {
-			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithVolumeMounts(mounts...))
-			Expect(specRenderer.Render(exampleCommand).VolumeMounts).To(ConsistOf(mounts))
+			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithVolumeMounts(mounts...))
+			Expect(specRenderer.Render().VolumeMounts).To(ConsistOf(mounts))
 		},
 			Entry("no volume devices are passed as options"),
 			Entry("one optional volume device is added to the renderer", volumeMount(mountName, mountPath)),
@@ -202,27 +207,27 @@ var _ = Describe("Container spec renderer", func() {
 		BeforeEach(func() {
 			expectedResource = resources("10", "100")
 			specRenderer = NewContainerSpecRenderer(
-				containerName, img, pullPolicy, WithResourceRequirements(expectedResource))
+				containerName, img, pullPolicy, WithCommand(exampleCommand), WithResourceRequirements(expectedResource))
 		})
 
 		It("the resource requirements are rendered into the container", func() {
-			Expect(specRenderer.Render(exampleCommand).Resources).To(Equal(expectedResource))
+			Expect(specRenderer.Render().Resources).To(Equal(expectedResource))
 		})
 	})
 
 	Context("with no capabilities option", func() {
 		It("all capabilities should be dropped", func() {
-			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithNoCapabilities())
-			Expect(specRenderer.Render(exampleCommand).SecurityContext.Capabilities.Drop).To(Equal([]k8sv1.Capability{"ALL"}))
+			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithNoCapabilities())
+			Expect(specRenderer.Render().SecurityContext.Capabilities.Drop).To(Equal([]k8sv1.Capability{"ALL"}))
 		})
 	})
 
 	Context("with drop-all capabilities option", func() {
 		It("all capabilities should be dropped, but added caps should be kept", func() {
 			vmi := simplestVMI()
-			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCapabilities(vmi), WithDropALLCapabilities())
-			Expect(specRenderer.Render(exampleCommand).SecurityContext.Capabilities.Drop).To(Equal([]k8sv1.Capability{"ALL"}))
-			Expect(specRenderer.Render(exampleCommand).SecurityContext.Capabilities.Add).ToNot(BeEmpty())
+			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithCapabilities(vmi), WithDropALLCapabilities())
+			Expect(specRenderer.Render().SecurityContext.Capabilities.Drop).To(Equal([]k8sv1.Capability{"ALL"}))
+			Expect(specRenderer.Render().SecurityContext.Capabilities.Add).ToNot(BeEmpty())
 		})
 	})
 
@@ -236,14 +241,14 @@ var _ = Describe("Container spec renderer", func() {
 				{Protocol: "UDP", Port: 80},
 				{Port: 90},
 				{Name: "other-http", Port: 80}}
-			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithPorts(
+			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithPorts(
 				vmiWithInterfaceWithPortAllowList(ifaceName, ports...)))
 		})
 
 		It("the container should feature the same port list", func() {
-			Expect(specRenderer.Render(exampleCommand).Ports).To(HaveLen(len(ports)))
+			Expect(specRenderer.Render().Ports).To(HaveLen(len(ports)))
 			for i := range ports {
-				Expect(specRenderer.Render(exampleCommand).Ports[i]).To(
+				Expect(specRenderer.Render().Ports[i]).To(
 					Equal(vmPortToContainerPort(ports[i])))
 			}
 		})
@@ -251,9 +256,9 @@ var _ = Describe("Container spec renderer", func() {
 
 	Context("container command and arguments", func() {
 		DescribeTable("", func(args ...string) {
-			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithArgs(args))
-			Expect(specRenderer.Render(exampleCommand).Command).To(Equal(exampleCommand))
-			Expect(specRenderer.Render(exampleCommand).Args).To(Equal(args))
+			specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithArgs(args))
+			Expect(specRenderer.Render().Command).To(Equal(exampleCommand))
+			Expect(specRenderer.Render().Args).To(Equal(args))
 		},
 			Entry("without input args"),
 			Entry("with an input argument", "do-stuff"),
@@ -264,18 +269,18 @@ var _ = Describe("Container spec renderer", func() {
 		Context("readiness probe", func() {
 			It("its pod should feature the same probe but with an additional 10 seconds initial delay", func() {
 				probe := dummyProbe()
-				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithReadinessProbe(
+				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithReadinessProbe(
 					vmiWithReadinessProbe(probe)))
-				Expect(specRenderer.Render(exampleCommand).ReadinessProbe).To(Equal(probeWithDelay(probe)))
+				Expect(specRenderer.Render().ReadinessProbe).To(Equal(probeWithDelay(probe)))
 			})
 		})
 
 		Context("liveness probe", func() {
 			It("its pod should feature the same probe but with an additional 10 seconds initial delay", func() {
 				probe := dummyProbe()
-				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithLivelinessProbe(
+				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithLivelinessProbe(
 					vmiWithLivenessProbe(probe)))
-				Expect(specRenderer.Render(exampleCommand).LivenessProbe).To(Equal(probeWithDelay(probe)))
+				Expect(specRenderer.Render().LivenessProbe).To(Equal(probeWithDelay(probe)))
 			})
 		})
 
@@ -285,9 +290,9 @@ var _ = Describe("Container spec renderer", func() {
 				probe.Handler = v1.Handler{
 					Exec: &k8sv1.ExecAction{Command: []string{"dummy-cli"}},
 				}
-				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithLivelinessProbe(
+				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithLivelinessProbe(
 					vmiWithLivenessProbe(probe)))
-				Expect(specRenderer.Render(exampleCommand).LivenessProbe.Exec.Command).To(HaveExactElements(
+				Expect(specRenderer.Render().LivenessProbe.Exec.Command).To(HaveExactElements(
 					"virt-probe",
 					"--domainName", "_",
 					"--timeoutSeconds", strconv.FormatInt(int64(dummyProbe().TimeoutSeconds), 10),
@@ -303,9 +308,9 @@ var _ = Describe("Container spec renderer", func() {
 				probe.Handler = v1.Handler{
 					Exec: &k8sv1.ExecAction{Command: expectedExecCmd},
 				}
-				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithLivelinessProbe(
+				specRenderer = NewContainerSpecRenderer(containerName, img, pullPolicy, WithCommand(exampleCommand), WithLivelinessProbe(
 					vmiWithLivenessProbe(probe)))
-				Expect(specRenderer.Render(exampleCommand).LivenessProbe.Exec.Command).To(Equal(expectedExecCmd))
+				Expect(specRenderer.Render().LivenessProbe.Exec.Command).To(Equal(expectedExecCmd))
 			})
 		})
 	})

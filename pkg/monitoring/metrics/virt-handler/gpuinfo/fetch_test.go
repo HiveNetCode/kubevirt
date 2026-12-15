@@ -28,8 +28,38 @@ import (
 	. "github.com/onsi/gomega"
 	"google.golang.org/grpc"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/tools/cache"
+
+	v1 "kubevirt.io/api/core/v1"
+
 	"kubevirt.io/kubevirt/pkg/monitoring/metrics/virt-handler/gpuinfo/podresources"
 )
+
+// emptyListerWatcher lists nothing and emits no events.
+type emptyListerWatcher struct{}
+
+func (emptyListerWatcher) List(metav1.ListOptions) (runtime.Object, error) {
+	return &v1.VirtualMachineInstanceList{}, nil
+}
+
+func (emptyListerWatcher) Watch(metav1.ListOptions) (watch.Interface, error) {
+	return watch.NewEmptyWatch(), nil
+}
+
+// fakeInformer builds a non-nil SharedIndexInformer with the standard
+// namespace index, satisfying the collector's informer gating without any
+// VMI registration.
+func fakeInformer() cache.SharedIndexInformer {
+	return cache.NewSharedIndexInformer(
+		emptyListerWatcher{},
+		&v1.VirtualMachineInstance{},
+		0,
+		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
+	)
+}
 
 // startFakePodResourcesServer serves a canned List response on a unix socket
 // and returns the socket path, so the fetch path is tested end to end through
@@ -99,7 +129,7 @@ var _ = Describe("fetchGPUAllocations", func() {
 			},
 		}))
 
-		allocations, err := (&gpuInfoCache{}).fetchGPUAllocations()
+		allocations, err := (&gpuInfoCache{vmiInformer: fakeInformer()}).fetchGPUAllocations()
 		Expect(err).NotTo(HaveOccurred())
 		Expect(allocations).To(Equal([]GPUAllocation{
 			{Namespace: "default", PodName: "virt-launcher-abc", Resource: "nvidia.com/gpu", UUID: "gpu-uuid-1"},
@@ -120,7 +150,7 @@ var _ = Describe("fetchGPUAllocations", func() {
 			}},
 		}))
 
-		allocations, err := (&gpuInfoCache{}).fetchGPUAllocations()
+		allocations, err := (&gpuInfoCache{vmiInformer: fakeInformer()}).fetchGPUAllocations()
 		Expect(err).NotTo(HaveOccurred())
 		Expect(allocations).To(BeEmpty())
 	})
@@ -138,14 +168,14 @@ var _ = Describe("fetchGPUAllocations", func() {
 			}},
 		}))
 
-		c := &gpuInfoCache{nodeName: "node-a"}
+		c := &gpuInfoCache{nodeName: "node-a", vmiInformer: fakeInformer()}
 		Expect(c.get()).To(HaveLen(1))
 	})
 
 	It("fails when the pod-resources socket is absent", func() {
 		setSocket(filepath.Join(GinkgoT().TempDir(), "kubelet.sock"))
 
-		_, err := (&gpuInfoCache{}).fetchGPUAllocations()
+		_, err := (&gpuInfoCache{vmiInformer: fakeInformer()}).fetchGPUAllocations()
 		Expect(err).To(HaveOccurred())
 	})
 })

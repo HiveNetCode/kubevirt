@@ -46,35 +46,15 @@ const (
 
 var migrationPortsRange = []int{LibvirtDirectMigrationPort, LibvirtBlockMigrationPort}
 
-type ProxyManager interface {
-	StartTargetListener(key string, mountRoot *safepath.Path, targetUnixFiles []string) error
-	GetTargetListenerPorts(key string) map[string]int
-	StopTargetListener(key string)
-
-	StartSourceListener(key string, targetAddress string, destSrcPortMap map[string]int, mountRoot *safepath.Path) error
-	GetSourceListenerFiles(key string) []string
-	StopSourceListener(key string)
-
-	OpenListenerCount() int
-
-	InitiateGracefulShutdown()
-}
-
 type migrationProxyManager struct {
 	sourceProxies      map[string][]*migrationProxy
 	targetProxies      map[string][]*migrationProxy
 	managerLock        sync.Mutex
 	serverTLSConfig    *tls.Config
-	clientTLSConfig    *tls.Config
 	migrationTLSConfig *tls.Config
 
 	isShuttingDown bool
 	config         *virtconfig.ClusterConfig
-}
-
-type MigrationProxyListener interface {
-	Start() error
-	Stop()
 }
 
 type migrationProxy struct {
@@ -90,7 +70,6 @@ type migrationProxy struct {
 
 	listener           net.Listener
 	serverTLSConfig    *tls.Config
-	clientTLSConfig    *tls.Config
 	migrationTLSConfig *tls.Config
 
 	logger *log.FilteredLogger
@@ -118,12 +97,11 @@ func GetMigrationPortsList(isBlockMigration bool) (ports []int) {
 	return
 }
 
-func NewMigrationProxyManager(serverTLSConfig *tls.Config, clientTLSConfig, migrationTLSConfig *tls.Config, config *virtconfig.ClusterConfig) ProxyManager {
+func NewMigrationProxyManager(serverTLSConfig *tls.Config, migrationTLSConfig *tls.Config, config *virtconfig.ClusterConfig) *migrationProxyManager {
 	return &migrationProxyManager{
 		sourceProxies:      make(map[string][]*migrationProxy),
 		targetProxies:      make(map[string][]*migrationProxy),
 		serverTLSConfig:    serverTLSConfig,
-		clientTLSConfig:    clientTLSConfig,
 		migrationTLSConfig: migrationTLSConfig,
 		config:             config,
 	}
@@ -203,7 +181,7 @@ func (m *migrationProxyManager) StartTargetListener(key string, mountRoot *safep
 	return nil
 }
 
-func (m *migrationProxyManager) GetSourceListenerFiles(key string) []string {
+func (m *migrationProxyManager) getSourceListenerFiles(key string) []string {
 	m.managerLock.Lock()
 	defer m.managerLock.Unlock()
 
@@ -304,10 +282,8 @@ func (m *migrationProxyManager) StartSourceListener(key string, targetAddress st
 			}
 		}
 	}
-	clientTLSConfig := m.clientTLSConfig
 	migrationTLSConfig := m.migrationTLSConfig
 	if m.config.GetMigrationConfiguration().DisableTLS != nil && *m.config.GetMigrationConfiguration().DisableTLS {
-		clientTLSConfig = nil
 		migrationTLSConfig = nil
 	}
 	proxiesList := []*migrationProxy{}
@@ -316,7 +292,7 @@ func (m *migrationProxyManager) StartSourceListener(key string, targetAddress st
 		targetFullAddr := net.JoinHostPort(targetAddress, destPort)
 		unixSocketPath := SourceUnixFile("/run/kubevirt", proxyKey)
 
-		proxy := NewSourceProxy(mountRoot, unixSocketPath, targetFullAddr, clientTLSConfig, migrationTLSConfig, key)
+		proxy := NewSourceProxy(mountRoot, unixSocketPath, targetFullAddr, migrationTLSConfig, key)
 
 		err := proxy.Start()
 		if err != nil {
@@ -359,12 +335,11 @@ func (m *migrationProxyManager) StopSourceListener(key string) {
 // SRC POD ENV(migration unix socket) <-> HOST ENV (tcp client) <-----> HOST ENV (tcp server) <-> TARGET POD ENV (virtqemud unix socket)
 
 // Source proxy exposes a unix socket server and pipes to an outbound TCP connection.
-
 func NewSourceProxy(
 	mountRoot *safepath.Path,
 	unixSocketPath string,
 	tcpTargetAddress string,
-	clientTLSConfig, migrationTLSConfig *tls.Config,
+	migrationTLSConfig *tls.Config,
 	vmiUID string) *migrationProxy {
 	return &migrationProxy{
 		mountRoot:          mountRoot,
@@ -374,7 +349,6 @@ func NewSourceProxy(
 		stopChan:           make(chan struct{}),
 		fdChan:             make(chan net.Conn, 1),
 		listenErrChan:      make(chan error, 1),
-		clientTLSConfig:    clientTLSConfig,
 		migrationTLSConfig: migrationTLSConfig,
 		logger:             log.Log.With("uid", vmiUID).With("listening", filepath.Base(unixSocketPath)).With("outbound", tcpTargetAddress),
 	}
@@ -504,16 +478,8 @@ func (m *migrationProxy) handleConnection(fd net.Conn) {
 
 	var conn net.Conn
 	var err error
-	if m.targetProtocol == "tcp" && m.clientTLSConfig != nil {
+	if m.targetProtocol == "tcp" && m.migrationTLSConfig != nil {
 		conn, err = tls.Dial(m.targetProtocol, m.targetAddress, m.migrationTLSConfig)
-		// Check for specific error (CN missmatch), fallback to old client TLS
-		if err != nil {
-			m.logger.Reason(err).Info("fallback to old tls config")
-			conn, err = tls.Dial(m.targetProtocol, m.targetAddress, m.clientTLSConfig)
-		} else if tlsErr := conn.(*tls.Conn).Handshake(); tlsErr != nil {
-			m.logger.Reason(tlsErr).Info("handshake failed, fallback to old tls config")
-			conn, err = tls.Dial(m.targetProtocol, m.targetAddress, m.clientTLSConfig)
-		}
 	} else if m.targetProtocol == "tcp" {
 		conn, err = net.Dial(m.targetProtocol, m.targetAddress)
 	} else if m.targetProtocol == "unix" {
