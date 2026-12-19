@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	kvtls "kubevirt.io/kubevirt/pkg/util/tls"
 
@@ -83,6 +84,11 @@ const (
 	// Environment variable names for client rate limiting configuration
 	EnvVirtOperatorClientQPS   = "VIRT_OPERATOR_CLIENT_QPS"
 	EnvVirtOperatorClientBurst = "VIRT_OPERATOR_CLIENT_BURST"
+
+	// serverReadHeaderTimeout bounds the TLS handshake and the request headers,
+	// so a client that sends them slowly cannot hold connections open
+	// (Slowloris).
+	serverReadHeaderTimeout = 10 * time.Second
 )
 
 type VirtOperatorApp struct {
@@ -374,9 +380,10 @@ func (app *VirtOperatorApp) Run() {
 		restfulContainer.Add(webService)
 
 		server := http.Server{
-			Addr:      app.ServiceListen.Address(),
-			Handler:   mux,
-			TLSConfig: promTLSConfig,
+			Addr:              app.ServiceListen.Address(),
+			Handler:           mux,
+			TLSConfig:         promTLSConfig,
+			ReadHeaderTimeout: serverReadHeaderTimeout,
 			// Disable HTTP/2
 			// See CVE-2023-44487
 			TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
@@ -426,8 +433,9 @@ func (app *VirtOperatorApp) Run() {
 	tlsConfig := kvtls.SetupTLSWithCertManager(caManager, app.operatorCertManager, tls.VerifyClientCertIfGiven, app.clusterConfig)
 
 	webhookServer := &http.Server{
-		Addr:      fmt.Sprintf("%s:%d", app.BindAddress, 8444),
-		TLSConfig: tlsConfig,
+		Addr:              fmt.Sprintf("%s:%d", app.BindAddress, 8444),
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
 	}
 
 	var mux http.ServeMux
