@@ -1271,6 +1271,15 @@ var _ = Describe("exportserver", func() {
 			Expect(srv.TLSConfig.ClientCAs).To(BeNil())
 			Expect(srv.TLSConfig.ClientAuth).To(Equal(tls.NoClientCert))
 		})
+
+		It("should bound only the header read, not the whole request", func() {
+			srv := server.buildServer(context.Background())
+
+			Expect(srv.ReadHeaderTimeout).To(Equal(serverReadHeaderTimeout))
+			Expect(srv.ReadHeaderTimeout).To(BeNumerically(">", 0))
+			Expect(srv.ReadTimeout).To(BeZero())
+			Expect(srv.WriteTimeout).To(BeZero())
+		})
 	})
 
 	Context("gzipHandler", func() {
