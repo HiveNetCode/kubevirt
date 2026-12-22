@@ -24,6 +24,15 @@ on:
         # gate (COMP-3860) a missing shim tag leaves hook-annotated VMIs in
         # ImagePullBackOff (staging-uae, 2026-11-27).
         default: "virt-operator virt-api virt-controller virt-handler virt-launcher sidecar-shim conformance pr-helper libguestfs-tools network-passt-binding"
+      centos_stream_version:
+        description: "CentOS Stream version for the virt-launcher RPM layer (9 or 10). 10 -> libvirt 12.5 / IOMMUFD-capable."
+        required: false
+        # 9 keeps the existing fleet behavior (libvirt 11.10). 10 selects the
+        # cs10 bazel config (--define=centos_stream_version=10) and the CS10
+        # builder, building virt-launcher against libvirt 12.5.0 — the floor for
+        # the IOMMUFD fdgroup path. hack/common.sh forwards it to
+        # BAZEL_CS_CONFIG, which every bazel run in the image build applies.
+        default: "9"
 
 # The repo default grants GITHUB_TOKEN write access. This job only reads the
 # repo and pushes with the OVH credentials, so the token needs nothing more.
@@ -144,6 +153,11 @@ jobs:
           # KubeVirt's Makefile takes its own image-name prefix from the
           # environment, so the path reaches make only as DOCKER_PREFIX.
           HIVE_IMAGE_REPO: ${{ vars.DOCKER_REGISTRY }}/hive-compute-infra/kubevirt
+          # Select the virt-launcher RPM layer / builder: 9 (default, libvirt
+          # 11.10) or 10 (libvirt 12.5, IOMMUFD floor). hack/common.sh turns this
+          # into BAZEL_CS_CONFIG=--config=csN, applied to every bazel run in the
+          # image build, and hack/dockerized picks the matching builder image.
+          KUBEVIRT_CENTOS_STREAM_VERSION: ${{ github.event.inputs.centos_stream_version || '9' }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
           INPUT_PUSH_TARGETS: ${{ github.event.inputs.push_targets }}
 
