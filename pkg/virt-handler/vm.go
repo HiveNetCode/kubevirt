@@ -1997,6 +1997,10 @@ func (c *VirtualMachineController) handleRunningVMI(vmi *v1.VirtualMachineInstan
 		return err
 	}
 
+	if err := c.syncMemoryHotplugSource(vmi); err != nil {
+		c.logger.Object(vmi).Reason(err).Errorf("Failed sync memory hotplug")
+	}
+
 	isolationRes, err := c.podIsolationDetector.Detect(vmi)
 	if err != nil {
 		return fmt.Errorf(failedDetectIsolationFmt, err)
@@ -2190,6 +2194,40 @@ func (c *VirtualMachineController) hotplugSriovInterfacesCommand(vmi *v1.Virtual
 		return fmt.Errorf("%s: %v", errMsgPrefix, err)
 	}
 
+	return nil
+}
+
+// syncMemoryHotplugSource grows guest memory in-place on the source side.
+// This mirrors hotplugMemory from migration-target.go but operates without migration,
+// enabling live RAM growth for non-migratable (CPU-only) VMs.
+func (c *VirtualMachineController) syncMemoryHotplugSource(vmi *v1.VirtualMachineInstance) error {
+	vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
+
+	if !vmiConditions.HasCondition(vmi, v1.VirtualMachineInstanceMemoryChange) {
+		return nil
+	}
+
+	client, err := c.launcherClients.GetVerifiedLauncherClient(vmi)
+	if err != nil {
+		// launcher unavailable; the condition will be re-evaluated on the next sync
+		return fmt.Errorf("cannot get launcher client for memory hotplug: %v", err)
+	}
+
+	options := virtualMachineOptions(vmi, nil, 0, nil, c.capabilities, c.clusterConfig)
+
+	if err := client.SyncVirtualMachineMemory(vmi, options); err != nil {
+		// Mark hotplug as failed — controller will require a restart
+		vmiConditions.UpdateCondition(vmi, &v1.VirtualMachineInstanceCondition{
+			Type:    v1.VirtualMachineInstanceMemoryChange,
+			Status:  k8sv1.ConditionFalse,
+			Reason:  memoryHotplugFailedReason,
+			Message: "memory hotplug failed, the VM configuration is not supported",
+		})
+		return err
+	}
+
+	vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceMemoryChange)
+	vmi.Status.Memory.GuestRequested = vmi.Spec.Domain.Memory.Guest
 	return nil
 }
 

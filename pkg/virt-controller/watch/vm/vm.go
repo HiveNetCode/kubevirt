@@ -3446,8 +3446,17 @@ func (c *Controller) handleMemoryHotplugRequest(vm *virtv1.VirtualMachine, vmi *
 	}
 
 	if !vmi.IsMigratable() {
-		setRestartRequired(vm, "memory updated in template spec. Memory-hotplug is only available for migratable VMs")
-		return nil
+		// For memory-only increases on non-migratable VMs, allow continuing to the
+		// in-place hotplug path (the source-side handler syncs memory without migration).
+		// Decreases or other spec changes still require a restart.
+		newGuest := vmCopyWithInstancetype.Spec.Template.Spec.Domain.Memory.Guest
+		guestCurrent := vmi.Status.Memory.GuestCurrent
+		if guestCurrent != nil && newGuest.Cmp(*guestCurrent) > 0 {
+			// Memory increase on non-migratable VM — proceed to in-place path
+		} else {
+			setRestartRequired(vm, "memory updated in template spec. Memory-hotplug is only available for migratable VMs")
+			return nil
+		}
 	}
 
 	if vmi.Spec.Domain.Memory.MaxGuest == nil {
