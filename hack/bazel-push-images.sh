@@ -81,24 +81,50 @@ fi
 
 PUSH_TARGETS=(${PUSH_TARGETS:-${default_targets}})
 
+# The OVH registry rate-limits bursts of pushes (HTTP 429 Too Many Requests)
+# and occasionally drops connections mid-push. Retry a failed image push with
+# exponential backoff instead of failing the whole build. Only transient
+# failures are retried; a plain build/auth error fails immediately.
+push_image() {
+    local target="${1}" repository="${2}" tag="${3}"
+    local max_attempts=6 attempt=1 delay=30
+    local log
+    log=$(mktemp)
+    trap 'rm -f "${log}"' RETURN
+
+    until bazel run \
+        --config=${ARCHITECTURE} ${BAZEL_CS_CONFIG} \
+        "//:push-${target}" -- --registry "${docker_prefix}" --repository "${repository}" --tag "${tag}" \
+        >"${log}" 2>&1; do
+        if ! grep -qiE '429|too many requests|502|503|504|connection reset|connection refused|EOF|timeout|temporary failure' "${log}"; then
+            cat "${log}"
+            return 1
+        fi
+        if (( attempt >= max_attempts )); then
+            cat "${log}"
+            echo "push of ${target}:${tag} still failing after ${attempt} attempts" >&2
+            return 1
+        fi
+        echo "push of ${target}:${tag} hit a transient registry failure (attempt ${attempt}/${max_attempts}); retrying in ${delay}s" >&2
+        tail -5 "${log}" >&2
+        sleep "${delay}"
+        attempt=$((attempt + 1))
+        delay=$(( delay * 2 > 300 ? 300 : delay * 2 ))
+    done
+    rm -f "${log}"
+    trap - RETURN
+}
+
 for tag in ${docker_tag} ${docker_tag_alt}; do
     for target in ${PUSH_TARGETS[@]}; do
-
-        bazel run \
-            --config=${ARCHITECTURE} ${BAZEL_CS_CONFIG} \
-            //:push-${target} -- --registry ${docker_prefix} --repository ${image_prefix}${target} --tag ${tag}
-
+        push_image "${target}" "${image_prefix}${target}" "${tag}"
     done
 done
 
 # for the imagePrefix operator test
 if [[ $image_prefix_alt ]]; then
     for target in ${PUSH_TARGETS[@]}; do
-
-        bazel run \
-            --config=${ARCHITECTURE} ${BAZEL_CS_CONFIG} \
-            //:push-${target} -- --registry ${docker_prefix} --repository ${image_prefix_alt}${target} --tag ${docker_tag}
-
+        push_image "${target}" "${image_prefix_alt}${target}" "${docker_tag}"
     done
 fi
 
