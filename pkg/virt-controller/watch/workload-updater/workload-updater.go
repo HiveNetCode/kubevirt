@@ -336,7 +336,11 @@ func (c *WorkloadUpdateController) doesRequireMigration(vmi *virtv1.VirtualMachi
 	if metav1.HasAnnotation(vmi.ObjectMeta, v1.WorkloadUpdateMigrationAbortionAnnotation) {
 		return false
 	}
-	if isHotplugInProgress(vmi) {
+	// CPU and memory hotplug are applied in place by virt-handler on the running
+	// source domain, so they must not trigger a migration here. Only conditions
+	// that genuinely require a migration (MigrationRequired, volumes update) do.
+	if controller.NewVirtualMachineInstanceConditionManager().HasConditionWithStatus(
+		vmi, virtv1.VirtualMachineInstanceMigrationRequired, k8sv1.ConditionTrue) {
 		return true
 	}
 	if isVolumesUpdateInProgress(vmi) {

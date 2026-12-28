@@ -641,6 +641,11 @@ func (c *Controller) handleCPUChangeRequest(vm *virtv1.VirtualMachine, vmi *virt
 	}
 
 	vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
+	if vmiConditions.HasConditionWithStatus(vmi, virtv1.VirtualMachineInstanceVCPUChange, k8score.ConditionFalse) {
+		setRestartRequired(vm, "CPU updated in template spec. CPU-hotplug failed and is not available for this VM configuration")
+		return nil
+	}
+
 	if vmiConditions.HasConditionWithStatus(vmi, virtv1.VirtualMachineInstanceVCPUChange, k8score.ConditionTrue) {
 		return fmt.Errorf("another CPU hotplug is in progress")
 	}
@@ -3446,8 +3451,17 @@ func (c *Controller) handleMemoryHotplugRequest(vm *virtv1.VirtualMachine, vmi *
 	}
 
 	if !vmi.IsMigratable() {
-		setRestartRequired(vm, "memory updated in template spec. Memory-hotplug is only available for migratable VMs")
-		return nil
+		// For memory-only increases on non-migratable VMs, allow continuing to the
+		// in-place hotplug path (the source-side handler syncs memory without migration).
+		// Decreases or other spec changes still require a restart.
+		newGuest := vmCopyWithInstancetype.Spec.Template.Spec.Domain.Memory.Guest
+		guestCurrent := vmi.Status.Memory.GuestCurrent
+		if guestCurrent != nil && newGuest.Cmp(*guestCurrent) > 0 {
+			// Memory increase on non-migratable VM — proceed to in-place path
+		} else {
+			setRestartRequired(vm, "memory updated in template spec. Memory-hotplug is only available for migratable VMs")
+			return nil
+		}
 	}
 
 	if vmi.Spec.Domain.Memory.MaxGuest == nil {
