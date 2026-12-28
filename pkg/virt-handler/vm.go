@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,6 +76,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/storage/snapshotoverlay"
 	storagetypes "kubevirt.io/kubevirt/pkg/storage/types"
 	"kubevirt.io/kubevirt/pkg/util"
+	"kubevirt.io/kubevirt/pkg/util/hardware"
 	"kubevirt.io/kubevirt/pkg/util/migrations"
 	virtconfig "kubevirt.io/kubevirt/pkg/virt-config"
 	"kubevirt.io/kubevirt/pkg/virt-config/featuregate"
@@ -2001,6 +2003,10 @@ func (c *VirtualMachineController) handleRunningVMI(vmi *v1.VirtualMachineInstan
 		c.logger.Object(vmi).Reason(err).Errorf("Failed sync memory hotplug")
 	}
 
+	if err := c.syncCPUHotplugSource(vmi); err != nil {
+		c.logger.Object(vmi).Reason(err).Errorf("Failed sync cpu hotplug")
+	}
+
 	isolationRes, err := c.podIsolationDetector.Detect(vmi)
 	if err != nil {
 		return fmt.Errorf(failedDetectIsolationFmt, err)
@@ -2228,6 +2234,63 @@ func (c *VirtualMachineController) syncMemoryHotplugSource(vmi *v1.VirtualMachin
 
 	vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceMemoryChange)
 	vmi.Status.Memory.GuestRequested = vmi.Spec.Domain.Memory.Guest
+	return nil
+}
+
+// syncCPUHotplugSource grows the guest vCPU count in-place on the source side.
+// This mirrors hotplugCPU from migration-target.go but operates without migration,
+// enabling live CPU growth for running VMs.
+func (c *VirtualMachineController) syncCPUHotplugSource(vmi *v1.VirtualMachineInstance) error {
+	vmiConditions := controller.NewVirtualMachineInstanceConditionManager()
+
+	if !vmiConditions.HasCondition(vmi, v1.VirtualMachineInstanceVCPUChange) {
+		return nil
+	}
+
+	if vmi.IsCPUDedicated() {
+		cpuLimitStr, ok := vmi.Labels[v1.VirtualMachinePodCPULimitsLabel]
+		if !ok || len(cpuLimitStr) == 0 {
+			return fmt.Errorf("cannot read CPU limit from VMI label")
+		}
+
+		cpuLimit, err := strconv.Atoi(cpuLimitStr)
+		if err != nil {
+			return fmt.Errorf("cannot parse CPU limit from VMI label: %v", err)
+		}
+
+		vcpus := hardware.GetNumberOfVCPUs(vmi.Spec.Domain.CPU)
+		if vcpus > int64(cpuLimit) {
+			return fmt.Errorf("number of requested VCPUS (%d) exceeds the limit (%d)", vcpus, cpuLimit)
+		}
+	}
+
+	client, err := c.launcherClients.GetVerifiedLauncherClient(vmi)
+	if err != nil {
+		return fmt.Errorf("cannot get launcher client for cpu hotplug: %v", err)
+	}
+
+	options := virtualMachineOptions(vmi, nil, 0, nil, c.capabilities, c.clusterConfig)
+
+	if err := client.SyncVirtualMachineCPUs(vmi, options); err != nil {
+		vmiConditions.UpdateCondition(vmi, &v1.VirtualMachineInstanceCondition{
+			Type:    v1.VirtualMachineInstanceVCPUChange,
+			Status:  k8sv1.ConditionFalse,
+			Reason:  cpuHotplugFailedReason,
+			Message: "cpu hotplug failed, the VM configuration is not supported",
+		})
+		return err
+	}
+
+	delete(vmi.Labels, v1.VirtualMachinePodCPULimitsLabel)
+	vmiConditions.RemoveCondition(vmi, v1.VirtualMachineInstanceVCPUChange)
+
+	if vmi.Status.CurrentCPUTopology == nil {
+		vmi.Status.CurrentCPUTopology = &v1.CPUTopology{}
+	}
+	vmi.Status.CurrentCPUTopology.Sockets = vmi.Spec.Domain.CPU.Sockets
+	vmi.Status.CurrentCPUTopology.Cores = vmi.Spec.Domain.CPU.Cores
+	vmi.Status.CurrentCPUTopology.Threads = vmi.Spec.Domain.CPU.Threads
+
 	return nil
 }
 

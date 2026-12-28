@@ -92,6 +92,8 @@ const (
 
 	// MemoryHotplugFailedReason is the reason set when the VM cannot hotplug memory
 	memoryHotplugFailedReason = "Memory Hotplug Failed"
+	// cpuHotplugFailedReason is the reason set when the VM cannot hotplug CPU
+	cpuHotplugFailedReason = "CPU Hotplug Failed"
 )
 
 type netconf interface {
