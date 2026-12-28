@@ -498,9 +498,29 @@ var _ = Describe("Workload Updater", func() {
 	})
 
 	Context("LiveUpdate features", func() {
-		It("VMI needs to be migrated when memory hotplug is requested", func() {
+		DescribeTable("hotplug conditions handled in place do not require a migration", func(conditionType v1.VirtualMachineInstanceConditionType) {
 			condition := v1.VirtualMachineInstanceCondition{
-				Type:   v1.VirtualMachineInstanceMemoryChange,
+				Type:   conditionType,
+				Status: k8sv1.ConditionTrue,
+			}
+			vmi := libvmi.New(
+				libvmi.WithName("testvm"),
+				libvmistatus.WithStatus(
+					libvmistatus.New(libvmistatus.WithCondition(condition)),
+				),
+			)
+
+			virtcontroller.NewVirtualMachineInstanceConditionManager().UpdateCondition(vmi, &condition)
+
+			Expect(controller.doesRequireMigration(vmi)).To(BeFalse())
+		},
+			Entry("memory hotplug", v1.VirtualMachineInstanceMemoryChange),
+			Entry("cpu hotplug", v1.VirtualMachineInstanceVCPUChange),
+		)
+
+		It("a migration-required condition still requires a migration", func() {
+			condition := v1.VirtualMachineInstanceCondition{
+				Type:   v1.VirtualMachineInstanceMigrationRequired,
 				Status: k8sv1.ConditionTrue,
 			}
 			vmi := libvmi.New(
