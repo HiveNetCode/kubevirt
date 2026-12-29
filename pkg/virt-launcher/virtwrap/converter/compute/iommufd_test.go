@@ -29,9 +29,10 @@ import (
 )
 
 var _ = Describe("IOMMUFD Domain Configurator", func() {
-	It("should set IOMMUFD on domain when enabled", func() {
+	It("should set IOMMUFD on a domain with host devices when enabled", func() {
 		vmi := libvmi.New()
-		var domain api.Domain
+		domain := api.Domain{}
+		domain.Spec.Devices.HostDevices = []api.HostDevice{{Type: "pci"}}
 
 		configurator := compute.NewIOMMUFDConfigurator(true)
 		Expect(configurator.Configure(vmi, &domain)).To(Succeed())
@@ -41,9 +42,20 @@ var _ = Describe("IOMMUFD Domain Configurator", func() {
 		Expect(domain.Spec.IOMMUFD.FDGroup).To(Equal("iommu"))
 	})
 
-	It("should not set IOMMUFD on domain when disabled", func() {
+	It("should not set IOMMUFD on a domain without host devices", func() {
 		vmi := libvmi.New()
 		var domain api.Domain
+
+		configurator := compute.NewIOMMUFDConfigurator(true)
+		Expect(configurator.Configure(vmi, &domain)).To(Succeed())
+
+		Expect(domain.Spec.IOMMUFD).To(BeNil())
+	})
+
+	It("should not set IOMMUFD on domain when disabled", func() {
+		vmi := libvmi.New()
+		domain := api.Domain{}
+		domain.Spec.Devices.HostDevices = []api.HostDevice{{Type: "pci"}}
 
 		configurator := compute.NewIOMMUFDConfigurator(false)
 		Expect(configurator.Configure(vmi, &domain)).To(Succeed())
