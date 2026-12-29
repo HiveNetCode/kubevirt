@@ -36,7 +36,14 @@ func NewIOMMUFDConfigurator(iommufdEnabled bool) IOMMUFDConfigurator {
 }
 
 func (i IOMMUFDConfigurator) Configure(_ *v1.VirtualMachineInstance, domain *api.Domain) error {
-	if i.iommufdEnabled {
+	// Only a domain with passthrough host devices needs the IOMMUFD backend.
+	// Emitting <iommufd fdgroup='iommu'/> on a plain CPU domain makes libvirt
+	// require the "iommu" fdgroup on every host that touches the domain XML --
+	// including a live-migration target, which has no way to be associated
+	// with the source's FD before the incoming domain is defined -- and the
+	// migration then fails with "file descriptor group 'iommu' was not
+	// associated with the domain".
+	if i.iommufdEnabled && len(domain.Spec.Devices.HostDevices) > 0 {
 		domain.Spec.IOMMUFD = &api.IOMMUFD{
 			Enabled: "yes",
 			FDGroup: "iommu",
