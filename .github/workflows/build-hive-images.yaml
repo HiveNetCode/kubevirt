@@ -179,4 +179,6 @@ jobs:
           echo "Fleet image set verified in ${HIVE_IMAGE_REPO}"
         env:
           HIVE_IMAGE_REPO: ${{ vars.DOCKER_REGISTRY }}/hive-compute-infra/kubevirt
+          # Test build for the IOMMUFD canary: CS10 = libvirt 12.5.0.
+          KUBEVIRT_CENTOS_STREAM_VERSION: "10"
           INPUT_TAG: ${{ github.event.inputs.tag }}
