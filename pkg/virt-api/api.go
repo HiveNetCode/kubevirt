@@ -96,6 +96,12 @@ const (
 	httpStatusNotFoundMessage     = "Not Found"
 	httpStatusBadRequestMessage   = "Bad Request"
 	httpStatusInternalServerError = "Internal Server Error"
+
+	// serverReadHeaderTimeout bounds the TLS handshake and the request headers,
+	// so a client that sends them slowly cannot hold connections open
+	// (Slowloris). net/http clears the read deadline once the headers are read,
+	// so streamed and hijacked connections are not cut by it.
+	serverReadHeaderTimeout = 10 * time.Second
 )
 
 type VirtApi interface {
@@ -1138,8 +1144,9 @@ func (app *virtAPIApp) startTLS(informerFactory controller.KubeInformerFactory) 
 
 	http.Handle("/metrics", promhttp.Handler())
 	server := &http.Server{
-		Addr:      fmt.Sprintf("%s:%d", app.BindAddress, app.Port),
-		TLSConfig: app.tlsConfig,
+		Addr:              fmt.Sprintf("%s:%d", app.BindAddress, app.Port),
+		TLSConfig:         app.tlsConfig,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
 		// Disable HTTP/2
 		// See CVE-2023-44487
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},

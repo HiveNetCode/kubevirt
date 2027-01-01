@@ -137,6 +137,12 @@ const (
 	defaultTlsKeyFilePath          = "/etc/virt-handler/servercertificates/tls.key"
 	defaultMigrationCertFilePath   = "/etc/virt-handler/migrationservercertificates/tls.crt"
 	defaultMigrationKeyFilePath    = "/etc/virt-handler/migrationservercertificates/tls.key"
+
+	// serverReadHeaderTimeout bounds the TLS handshake and the request headers,
+	// so a client that sends them slowly cannot hold connections open
+	// (Slowloris). net/http clears the read deadline once the headers are read,
+	// so streamed and hijacked connections are not cut by it.
+	serverReadHeaderTimeout = 10 * time.Second
 )
 
 var (
@@ -687,9 +693,10 @@ func (app *virtHandlerApp) runPrometheusServer(errCh chan error) {
 	log.Log.V(1).Infof("metrics: max concurrent requests=%d", app.MaxRequestsInFlight)
 	mux.Handle("/metrics", metricshandler.Handler(app.MaxRequestsInFlight))
 	server := http.Server{
-		Addr:      app.ServiceListen.Address(),
-		Handler:   mux,
-		TLSConfig: app.promTLSConfig,
+		Addr:              app.ServiceListen.Address(),
+		Handler:           mux,
+		TLSConfig:         app.promTLSConfig,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
 		// Disable HTTP/2
 		// See CVE-2023-44487
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
@@ -708,9 +715,10 @@ func (app *virtHandlerApp) runVMStatsServer(vmStatsHandler *rest.VMStatsHandler)
 		Returns(http.StatusOK, "OK", map[string]*rest.VMStatsResult{}))
 	mux.Add(webService)
 	server := http.Server{
-		Addr:      fmt.Sprintf("%s:%d", app.ServiceListen.BindAddress, app.vmStatsServerPort),
-		Handler:   mux,
-		TLSConfig: app.vmStatsTLSConfig,
+		Addr:              fmt.Sprintf("%s:%d", app.ServiceListen.BindAddress, app.vmStatsServerPort),
+		Handler:           mux,
+		TLSConfig:         app.vmStatsTLSConfig,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
 		// Disable HTTP/2
 		// See CVE-2023-44487
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},
@@ -746,8 +754,9 @@ func (app *virtHandlerApp) runServer(errCh chan error, consoleHandler *rest.Cons
 		Addr:    fmt.Sprintf("%s:%d", app.ServiceListen.BindAddress, app.consoleServerPort),
 		Handler: restful.DefaultContainer,
 		// we use migration TLS also for console connections (initiated by virt-api)
-		TLSConfig:   app.serverTLSConfig,
-		IdleTimeout: 60 * time.Second,
+		TLSConfig:         app.serverTLSConfig,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		IdleTimeout:       60 * time.Second,
 	}
 	metrics.SetVirtHandlerReady()
 	errCh <- server.ListenAndServeTLS("", "")

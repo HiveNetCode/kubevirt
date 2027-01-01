@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/spf13/pflag"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -36,6 +37,11 @@ import (
 const (
 	injectedVolumeName = "test-injected-volume"
 	injectedMountPath  = "/opt/test-injected"
+
+	// serverReadHeaderTimeout bounds the TLS handshake and the request headers,
+	// so a client that sends them slowly cannot hold connections open
+	// (Slowloris).
+	serverReadHeaderTimeout = 10 * time.Second
 )
 
 var (
@@ -66,7 +72,11 @@ func main() {
 	addr := fmt.Sprintf(":%d", port)
 	log.Log.Infof("Starting webhook server on %s with TLS", addr)
 
-	if err := http.ListenAndServeTLS(addr, certFile, keyFile, nil); err != nil {
+	server := &http.Server{
+		Addr:              addr,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+	}
+	if err := server.ListenAndServeTLS(certFile, keyFile); err != nil {
 		log.Log.Reason(err).Errorf("Failed to start webhook server")
 		os.Exit(1)
 	}

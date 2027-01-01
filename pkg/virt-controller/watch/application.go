@@ -135,6 +135,11 @@ const (
 
 	defaultPromCertFilePath = "/etc/virt-controller/certificates/tls.crt"
 	defaultPromKeyFilePath  = "/etc/virt-controller/certificates/tls.key"
+
+	// serverReadHeaderTimeout bounds the TLS handshake and the request headers,
+	// so a client that sends them slowly cannot hold connections open
+	// (Slowloris).
+	serverReadHeaderTimeout = 10 * time.Second
 )
 
 var (
@@ -584,9 +589,10 @@ func (vca *VirtControllerApp) Run() {
 		_ = httpLogger.Level(log.INFO).Log("action", "listening", "interface", vca.BindAddress, "port", vca.Port)
 		http.Handle("/metrics", promhttp.Handler())
 		server := http.Server{
-			Addr:      vca.Address(),
-			Handler:   http.DefaultServeMux,
-			TLSConfig: promTLSConfig,
+			Addr:              vca.Address(),
+			Handler:           http.DefaultServeMux,
+			TLSConfig:         promTLSConfig,
+			ReadHeaderTimeout: serverReadHeaderTimeout,
 			// Disable HTTP/2
 			// See CVE-2023-44487
 			TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){},

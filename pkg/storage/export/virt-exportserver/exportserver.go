@@ -78,6 +78,12 @@ const (
 
 	defaultMapPageSize = 512
 	nbdServingTimeout  = 10 * time.Second
+
+	// serverReadHeaderTimeout bounds the TLS handshake and the request headers,
+	// so a client that sends them slowly cannot hold connections open
+	// (Slowloris). net/http clears the read deadline once the headers are read,
+	// so streamed and hijacked connections are not cut by it.
+	serverReadHeaderTimeout = 10 * time.Second
 )
 
 var (
@@ -333,9 +339,10 @@ func (s *exportServer) buildServer(ctx context.Context) *http.Server {
 	}
 
 	return &http.Server{
-		Addr:      s.ListenAddr,
-		Handler:   s.handler,
-		TLSConfig: tlsConfig,
+		Addr:              s.ListenAddr,
+		Handler:           s.handler,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
 		BaseContext: func(_ net.Listener) context.Context {
 			return ctx
 		},
